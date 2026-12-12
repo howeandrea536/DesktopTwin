@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security;
 using System.Text;
 using DesktopTwin.Interop;
+using Xunit.Abstractions;
 
 namespace DesktopTwin.Tests;
 
@@ -15,6 +16,13 @@ namespace DesktopTwin.Tests;
 public sealed class ProcessNativeMethodsTests
 {
     private const int ErrorInvalidData = 13;
+
+    private readonly ITestOutputHelper _output;
+
+    public ProcessNativeMethodsTests(ITestOutputHelper output)
+    {
+        _output = output;
+    }
 
     [Fact]
     public void 身份完全一致时终止并等待该进程()
@@ -30,6 +38,31 @@ public sealed class ProcessNativeMethodsTests
         });
         Assert.NotNull(process);
         var identity = CaptureProcess(process!);
+        _output.WriteLine(
+            $"PID={identity.ProcessId} session={identity.SessionId} "
+            + $"creation={identity.CreationTimeUtc} path={identity.ImagePath}");
+
+        if (identity.SessionId == 0)
+        {
+            // GitHub 托管的 Windows 运行器偶尔以服务会话（session 0）运行，
+            // 此时没有可验证的“同子会话”前提；生产只对子会话里的代理调用，
+            // 永远不会传 0。这里退化为验证 0 会被拒绝，避免把运行器环境
+            // 差异当成产品回归，也不放宽其他用例的身份校验。
+            var rejected = ProcessNativeMethods.TryTerminateProcessExact(
+                identity.ProcessId,
+                0,
+                identity.CreationTimeUtc,
+                identity.ImagePath,
+                timeoutMilliseconds: 5000,
+                out var terminatedOnSessionZero,
+                out var sessionZeroError);
+
+            Assert.False(rejected);
+            Assert.False(terminatedOnSessionZero);
+            Assert.Equal(ErrorInvalidData, sessionZeroError);
+            KillQuietly(process!);
+            return;
+        }
 
         var succeeded = ProcessNativeMethods.TryTerminateProcessExact(
             identity.ProcessId,
@@ -40,9 +73,30 @@ public sealed class ProcessNativeMethodsTests
             out var terminated,
             out var errorCode);
 
-        Assert.True(succeeded, $"精确身份终止失败，Win32 错误码：{errorCode}");
+        Assert.True(
+            succeeded,
+            $"精确身份终止失败，Win32 错误码：{errorCode}；PID={identity.ProcessId} "
+            + $"session={identity.SessionId} creation={identity.CreationTimeUtc} "
+            + $"path={identity.ImagePath}");
         Assert.True(terminated);
         Assert.True(process!.WaitForExit(5000));
+    }
+
+    private static void KillQuietly(Process process)
+    {
+        try
+        {
+            if (!process.HasExited)
+            {
+                process.Kill();
+            }
+        }
+        catch (InvalidOperationException)
+        {
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+        }
     }
 
     [Fact]

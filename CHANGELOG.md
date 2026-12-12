@@ -78,7 +78,7 @@
 - `desktop_screenshot` 新增 `transport` 和 `scale`：可使用子会话 GDI 截图、RDP 控件
   Windows.Graphics.Capture 截图，以及 1:1 的 `native` 截图。窗口被遮挡、最小化或隐藏时，
   `viewport` 会复用常驻 WGC 会话，不把窗口拉到前台，也不改变可见性状态。
-- `desktop_launch_process` 和 `desktop_kill_process` 新增 `elevated`：即使分身端代理不可用，
+- `desktop_process_launch` 和 `desktop_process_kill` 新增 `elevated`：即使分身端代理不可用，
   仍可由主进程以最高令牌启动或结束进程；提权启动会尽力返回新进程的 PID。
 - 新增窗口、进程、UIA 和键鼠操作的会话归属校验，拒绝跨会话目标和结束后台代理自身。
 

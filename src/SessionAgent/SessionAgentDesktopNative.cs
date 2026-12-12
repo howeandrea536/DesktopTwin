@@ -30,7 +30,21 @@ namespace DesktopTwinSessionAgent
         public const int SmCxVirtualScreen = 78;
         public const int SmCyVirtualScreen = 79;
         public const int SwRestore = 9;
+        public const int SwMaximize = 3;
+        public const uint SwpNoSize = 0x0001;
+        public const uint SwpNoZOrder = 0x0004;
+        public const uint SwpNoActivate = 0x0010;
         public const uint WmClose = 0x0010;
+        public const uint WmMouseMove = 0x0200;
+        public const uint WmLButtonDown = 0x0201;
+        public const uint WmLButtonUp = 0x0202;
+        public const uint WmRButtonDown = 0x0204;
+        public const uint WmRButtonUp = 0x0205;
+        public const uint WmMButtonDown = 0x0207;
+        public const uint WmMButtonUp = 0x0208;
+        public const uint WmChar = 0x0102;
+        public const uint WmKeyDown = 0x0100;
+        public const uint WmKeyUp = 0x0101;
 
         [StructLayout(LayoutKind.Sequential)]
         public struct Point
@@ -123,10 +137,25 @@ namespace DesktopTwinSessionAgent
         public static extern uint GetWindowThreadProcessId(IntPtr window, out int processId);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr window, uint command);
+
+        [DllImport("user32.dll")]
         public static extern IntPtr GetAncestor(IntPtr window, uint flags);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetClientRect(IntPtr window, out Rect rect);
+
+        [DllImport("user32.dll")]
+        public static extern bool ClientToScreen(IntPtr window, ref Point point);
+
+        [DllImport("user32.dll")]
+        public static extern bool ScreenToClient(IntPtr window, ref Point point);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr window);
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr parameter);
@@ -153,5 +182,15 @@ namespace DesktopTwinSessionAgent
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(
+            IntPtr window,
+            IntPtr insertAfter,
+            int x,
+            int y,
+            int width,
+            int height,
+            uint flags);
     }
 }

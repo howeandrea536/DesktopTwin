@@ -142,6 +142,7 @@ internal sealed class SessionAgentService : IDisposable
     private ChildSessionIdentity? _acceptedLimitedFallbackIdentity;
     private string? _hotkeyArgument;
     private string? _controlPipeArgument;
+    private readonly Func<string?>? _controlPipeProvider;
 
     /// <summary>连续读心跳失败的次数；成功一次就清零。</summary>
     private int _consecutiveHeartbeatReadFailures;
@@ -207,11 +208,13 @@ internal sealed class SessionAgentService : IDisposable
         string? legacyAgentPath = null,
         ISessionAgentStartupRegistration? startupRegistration = null,
         Func<AgentStopResult>? stopIsolatedAgent = null,
-        string? shellGatePath = null)
+        string? shellGatePath = null,
+        Func<string?>? controlPipeProvider = null)
     {
         _dispatcher = dispatcher;
         _stopIsolatedAgent = stopIsolatedAgent ?? StopAgentForStartupIsolation;
         _shellGatePath = shellGatePath ?? DefaultShellGatePath;
+        _controlPipeProvider = controlPipeProvider;
         _dataDirectory = dataDirectory
             ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -2043,12 +2046,45 @@ internal sealed class SessionAgentService : IDisposable
         _dispatcher.BeginInvoke(() => SwitchRequested?.Invoke(this, EventArgs.Empty));
     }
 
+    /// <summary>
+    /// 拉起代理前重新读取当前 MCP 控制管道，避免应用启动时尚未执行
+    /// <see cref="EnsureInstalled"/>、但看门狗已经重启代理的竞态：那种情况下
+    /// 旧实现会用一个没有 --control-pipe 的命令行拉起代理，MCP 永久超时。
+    /// </summary>
+    private string? ResolveControlPipeForLaunch()
+    {
+        if (_controlPipeProvider is null)
+        {
+            return _controlPipeArgument;
+        }
+
+        string? current;
+        try
+        {
+            current = _controlPipeProvider();
+        }
+        catch (Exception exception)
+        {
+            AppLog.Warn("读取当前 MCP 控制管道失败，沿用上次安装参数。", exception);
+            return _controlPipeArgument;
+        }
+
+        current = string.IsNullOrWhiteSpace(current) ? null : current;
+        if (!string.Equals(current, _controlPipeArgument, StringComparison.Ordinal))
+        {
+            AppLog.Warn("拉起代理时控制管道与安装参数不一致，使用当前 MCP 设置。");
+            _controlPipeArgument = current;
+        }
+
+        return _controlPipeArgument;
+    }
+
     private string BuildAgentArguments()
     {
         var process = Process.GetCurrentProcess();
         return BuildAgentArguments(
             _hotkeyArgument,
-            _controlPipeArgument,
+            ResolveControlPipeForLaunch(),
             process.SessionId);
     }
 
@@ -2067,7 +2103,7 @@ internal sealed class SessionAgentService : IDisposable
         var process = Process.GetCurrentProcess();
         return BuildAgentArguments(
             _hotkeyArgument,
-            _controlPipeArgument,
+            ResolveControlPipeForLaunch(),
             process.SessionId,
             identity.SessionId,
             identity.LogonTimeUtc);

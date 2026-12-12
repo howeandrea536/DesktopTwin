@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Automation;
 
 namespace DesktopTwinSessionAgent
@@ -19,6 +20,8 @@ namespace DesktopTwinSessionAgent
         private static readonly object Sync = new object();
         private static readonly Dictionary<int, CacheEntry> ElementCache =
             new Dictionary<int, CacheEntry>();
+        private static readonly Dictionary<string, int> RuntimeIndex =
+            new Dictionary<string, int>(StringComparer.Ordinal);
         private static readonly TimeSpan CacheLifetime = TimeSpan.FromMinutes(5);
         private static readonly TimeSpan CacheCleanupInterval = TimeSpan.FromSeconds(30);
         private static int _nextElementId = 1;
@@ -49,6 +52,7 @@ namespace DesktopTwinSessionAgent
         {
             public AutomationElement Element;
             public DateTime ExpiresUtc;
+            public string RuntimeKey;
         }
 
         public static object Tree(Dictionary<string, object> args)
@@ -142,6 +146,99 @@ namespace DesktopTwinSessionAgent
             }
         }
 
+        public static object Focused(Dictionary<string, object> args)
+        {
+            AutomationElement focused;
+            try
+            {
+                focused = AutomationElement.FocusedElement;
+            }
+            catch (Exception exception)
+            {
+                throw MapException(exception, "读取焦点元素失败。");
+            }
+
+            if (focused == null)
+            {
+                return new Dictionary<string, object> { { "found", false } };
+            }
+
+            var described = Describe(focused, 0, includePatterns: true);
+            if (described == null)
+            {
+                return new Dictionary<string, object> { { "found", false } };
+            }
+
+            described["windowId"] = GetTopLevelWindowHandle(focused);
+            try
+            {
+                ValuePattern valuePattern;
+                if (TryGetPattern(focused, ValuePattern.Pattern, out valuePattern))
+                {
+                    described["value"] = valuePattern.Current.Value;
+                }
+            }
+            catch (Exception)
+            {
+                // 部分提供程序声明了 ValuePattern 但读取值会抛异常。
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "found", true },
+                { "element", described }
+            };
+        }
+
+        private static int GetTopLevelWindowHandle(AutomationElement element)
+        {
+            var current = element;
+            var windowId = 0;
+            for (var depth = 0; depth < 64; depth++)
+            {
+                try
+                {
+                    var handle = current.Current.NativeWindowHandle;
+                    if (handle != 0)
+                    {
+                        windowId = handle;
+                    }
+
+                    var parent = TreeWalker.RawViewWalker.GetParent(current);
+                    if (parent == null
+                        || Automation.Compare(parent, AutomationElement.RootElement))
+                    {
+                        break;
+                    }
+
+                    current = parent;
+                }
+                catch (Exception)
+                {
+                    break;
+                }
+            }
+
+            return windowId;
+        }
+
+        private static string GetMinimizedWarning(IntPtr window)
+        {
+            try
+            {
+                if (window != IntPtr.Zero && DesktopNative.IsIconic(window))
+                {
+                    return "目标窗口已最小化，后台点击/输入可能不生效；"
+                           + "可先 desktop_window_focus 或改用 foreground。";
+                }
+            }
+            catch (Exception)
+            {
+            }
+
+            return null;
+        }
+
         public static object Find(Dictionary<string, object> args)
         {
             var window = ResolveWindow(args);
@@ -173,6 +270,12 @@ namespace DesktopTwinSessionAgent
             }
 
             var maxResults = GetInt(args, "maxResults", 1, 100, DefaultMaxResults);
+            var hasIndex = HasValue(args, "index");
+            var index = hasIndex ? GetInt(args, "index", 0, 99, 0) : 0;
+            if (hasIndex && maxResults < index + 1)
+            {
+                maxResults = Math.Min(100, index + 1);
+            }
 
             // 不用 FindAll：它会先物化全部后代再按 maxResults 截断，
             // 大文档上会长时间占住唯一的控制线程。这里做有界深度优先遍历，
@@ -225,12 +328,77 @@ namespace DesktopTwinSessionAgent
                 }
             }
 
-            return new Dictionary<string, object>
+            if (hasIndex)
+            {
+                if (results.Count == 0)
+                {
+                    throw new AgentOperationException(
+                        "element_not_found",
+                        "没有匹配的元素；请放宽名称或控件类型。");
+                }
+
+                if (index >= results.Count)
+                {
+                    throw new AgentOperationException(
+                        "element_index_out_of_range",
+                        "index=" + index + " 超出匹配数量 " + results.Count
+                        + "。候选：" + DescribeCandidates(results, 5));
+                }
+            }
+
+            var payload = new Dictionary<string, object>
             {
                 { "elements", results },
                 { "count", results.Count },
                 { "truncated", truncated }
             };
+            if (hasIndex)
+            {
+                payload["selectedIndex"] = index;
+                payload["selected"] = results[index];
+                payload["candidateCount"] = results.Count;
+            }
+
+            return payload;
+        }
+
+        private static string DescribeCandidates(List<object> results, int limit)
+        {
+            var parts = new List<string>();
+            var count = Math.Min(limit, results.Count);
+            for (var i = 0; i < count; i++)
+            {
+                var item = results[i] as Dictionary<string, object>;
+                if (item == null)
+                {
+                    continue;
+                }
+
+                string name = item.ContainsKey("name")
+                    ? Convert.ToString(item["name"])
+                    : String.Empty;
+                string controlType = item.ContainsKey("controlType")
+                    ? Convert.ToString(item["controlType"])
+                    : String.Empty;
+                var bounds = item.ContainsKey("bounds")
+                    ? item["bounds"] as Dictionary<string, object>
+                    : null;
+                var rect = String.Empty;
+                if (bounds != null)
+                {
+                    rect = " (" + bounds["left"] + "," + bounds["top"]
+                           + "," + bounds["width"] + "x" + bounds["height"] + ")";
+                }
+
+                parts.Add("#" + i + " " + controlType + " \"" + Truncate(name, 40) + "\"" + rect);
+            }
+
+            if (results.Count > limit)
+            {
+                parts.Add("... 共 " + results.Count + " 个");
+            }
+
+            return String.Join("; ", parts.ToArray());
         }
 
         private static void FindMatches(
@@ -393,6 +561,40 @@ namespace DesktopTwinSessionAgent
                 throw new AgentOperationException("element_stale", "元素已经失效。");
             }
 
+            if (GetBool(args, "includeText", false))
+            {
+                var maxLength = GetInt(args, "maxLength", 1, 1000000, DefaultTextLimit);
+                try
+                {
+                    TextPattern textPattern;
+                    if (TryGetPattern(element, TextPattern.Pattern, out textPattern))
+                    {
+                        described["text"] = textPattern.DocumentRange.GetText(maxLength);
+                        described["textSource"] = "textPattern";
+                    }
+                    else
+                    {
+                        ValuePattern valuePattern;
+                        if (TryGetPattern(element, ValuePattern.Pattern, out valuePattern))
+                        {
+                            described["text"] = Truncate(valuePattern.Current.Value, maxLength);
+                            described["textSource"] = "valuePattern";
+                        }
+                        else
+                        {
+                            described["text"] = Truncate(
+                                element.Current.Name ?? String.Empty,
+                                maxLength);
+                            described["textSource"] = "name";
+                        }
+                    }
+                }
+                catch (Exception exception)
+                {
+                    described["textError"] = exception.Message;
+                }
+            }
+
             return described;
         }
 
@@ -404,6 +606,9 @@ namespace DesktopTwinSessionAgent
             {
                 action = "invoke";
             }
+
+            var delivery = GetString(args, "delivery", false) ?? "auto";
+            var background = String.Equals(delivery, "background", StringComparison.OrdinalIgnoreCase);
 
             try
             {
@@ -459,7 +664,7 @@ namespace DesktopTwinSessionAgent
                         element.SetFocus();
                         break;
                     case "click":
-                        ClickElement(element);
+                        ClickElement(element, background);
                         break;
                     default:
                         throw new AgentOperationException(
@@ -476,12 +681,24 @@ namespace DesktopTwinSessionAgent
                 throw MapException(exception, "UIA 操作失败。");
             }
 
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 { "elementId", GetCachedId(element) },
                 { "action", action },
+                { "delivery", background ? "background" : "foreground" },
                 { "ok", true }
             };
+            if (background)
+            {
+                var warning = GetMinimizedWarning(
+                    new IntPtr(GetTopLevelWindowHandle(element)));
+                if (warning != null)
+                {
+                    result["warning"] = warning;
+                }
+            }
+
+            return result;
         }
 
         public static object SetValue(Dictionary<string, object> args)
@@ -563,6 +780,131 @@ namespace DesktopTwinSessionAgent
             }
         }
 
+        public static object State(Dictionary<string, object> args)
+        {
+            var element = ResolveElement(args);
+            try
+            {
+                var information = element.Current;
+                var bounds = information.BoundingRectangle;
+                var state = new Dictionary<string, object>
+                {
+                    { "elementId", GetCachedId(element) },
+                    { "name", information.Name ?? String.Empty },
+                    { "automationId", information.AutomationId ?? String.Empty },
+                    { "className", information.ClassName ?? String.Empty },
+                    { "controlType", StripControlTypePrefix(
+                        information.ControlType == null
+                            ? String.Empty
+                            : information.ControlType.ProgrammaticName) },
+                    { "isEnabled", information.IsEnabled },
+                    { "isOffscreen", information.IsOffscreen },
+                    { "hasKeyboardFocus", information.HasKeyboardFocus },
+                    {
+                        "bounds",
+                        new Dictionary<string, object>
+                        {
+                            { "left", bounds.IsEmpty ? 0 : (int)bounds.Left },
+                            { "top", bounds.IsEmpty ? 0 : (int)bounds.Top },
+                            { "width", bounds.IsEmpty ? 0 : (int)bounds.Width },
+                            { "height", bounds.IsEmpty ? 0 : (int)bounds.Height }
+                        }
+                    }
+                };
+
+                var patterns = new List<string>();
+                try
+                {
+                    foreach (var pattern in element.GetSupportedPatterns())
+                    {
+                        patterns.Add(StripPatternPrefix(pattern.ProgrammaticName));
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                state["patterns"] = patterns;
+                var comparable = false;
+
+                try
+                {
+                    ValuePattern valuePattern;
+                    if (TryGetPattern(element, ValuePattern.Pattern, out valuePattern))
+                    {
+                        state["value"] = valuePattern.Current.Value ?? String.Empty;
+                        comparable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                try
+                {
+                    TogglePattern togglePattern;
+                    if (TryGetPattern(element, TogglePattern.Pattern, out togglePattern))
+                    {
+                        state["toggleState"] = togglePattern.Current.ToggleState.ToString();
+                        comparable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                try
+                {
+                    SelectionItemPattern selectionItem;
+                    if (TryGetPattern(element, SelectionItemPattern.Pattern, out selectionItem))
+                    {
+                        state["selected"] = selectionItem.Current.IsSelected;
+                        comparable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                try
+                {
+                    ExpandCollapsePattern expandCollapse;
+                    if (TryGetPattern(element, ExpandCollapsePattern.Pattern, out expandCollapse))
+                    {
+                        state["expandState"] = expandCollapse.Current.ExpandCollapseState.ToString();
+                        comparable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                try
+                {
+                    RangeValuePattern rangeValue;
+                    if (TryGetPattern(element, RangeValuePattern.Pattern, out rangeValue))
+                    {
+                        state["rangeValue"] = rangeValue.Current.Value;
+                        comparable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                }
+
+                state["hasComparableState"] = comparable;
+                return state;
+            }
+            catch (AgentOperationException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                throw MapException(exception, "读取元素状态失败。");
+            }
+        }
+
         private static AutomationElement ResolveWindow(Dictionary<string, object> args)
         {
             IntPtr window;
@@ -621,7 +963,7 @@ namespace DesktopTwinSessionAgent
                         return entry.Element;
                     }
 
-                    ElementCache.Remove(elementId);
+                    RemoveCachedEntry(elementId);
                 }
             }
 
@@ -714,7 +1056,7 @@ namespace DesktopTwinSessionAgent
             }
         }
 
-        private static void ClickElement(AutomationElement element)
+        private static void ClickElement(AutomationElement element, bool background)
         {
             // 先尝试语义调用；没有 InvokePattern 的控件再退回鼠标坐标点击。
             InvokePattern invoke;
@@ -738,6 +1080,12 @@ namespace DesktopTwinSessionAgent
                 return;
             }
 
+            if (background)
+            {
+                PostElementClick(element);
+                return;
+            }
+
             System.Windows.Point point;
             try
             {
@@ -745,9 +1093,30 @@ namespace DesktopTwinSessionAgent
             }
             catch (Exception)
             {
-                throw new AgentOperationException(
-                    "element_not_clickable",
-                    "元素没有可点击的屏幕区域。");
+                // 文档/编辑类控件（例如记事本正文）经常不实现
+                // GetClickablePoint，但边界矩形是有效的，退回边界中心。
+                System.Windows.Rect bounds;
+                try
+                {
+                    bounds = element.Current.BoundingRectangle;
+                }
+                catch (Exception)
+                {
+                    throw new AgentOperationException(
+                        "element_not_clickable",
+                        "元素没有可点击的屏幕区域。");
+                }
+
+                if (bounds.IsEmpty || bounds.Width < 1 || bounds.Height < 1)
+                {
+                    throw new AgentOperationException(
+                        "element_not_clickable",
+                        "元素没有可点击的屏幕区域。");
+                }
+
+                point = new System.Windows.Point(
+                    bounds.Left + bounds.Width / 2,
+                    bounds.Top + bounds.Height / 2);
             }
 
             // GetClickablePoint 可能只是边界中心；若该点被其他窗口覆盖，
@@ -796,6 +1165,189 @@ namespace DesktopTwinSessionAgent
                         return false;
                     }
                 });
+        }
+
+        private static void PostElementClick(AutomationElement element)
+        {
+            var hwnd = GetElementHandle(element);
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new AgentOperationException(
+                    "background_not_supported",
+                    "元素没有可用于后台点击的窗口句柄。");
+            }
+
+            System.Windows.Rect bounds;
+            try
+            {
+                bounds = element.Current.BoundingRectangle;
+            }
+            catch (Exception exception)
+            {
+                throw MapException(exception, "无法读取元素位置。");
+            }
+
+            if (bounds.IsEmpty || bounds.Width < 1 || bounds.Height < 1)
+            {
+                throw new AgentOperationException(
+                    "element_not_clickable",
+                    "元素没有可点击的屏幕区域。");
+            }
+
+            var clientPoint = new DesktopNative.Point
+            {
+                X = (int)(bounds.Left + bounds.Width / 2),
+                Y = (int)(bounds.Top + bounds.Height / 2)
+            };
+            if (!DesktopNative.ScreenToClient(hwnd, ref clientPoint))
+            {
+                throw new AgentOperationException(
+                    "background_not_supported",
+                    "无法把元素位置换算到目标窗口客户区。");
+            }
+
+            var lParam = (IntPtr)((clientPoint.Y << 16) | (clientPoint.X & 0xFFFF));
+            PostMouseMessage(hwnd, DesktopNative.WmMouseMove, IntPtr.Zero, lParam);
+            PostMouseMessage(hwnd, DesktopNative.WmLButtonDown, new IntPtr(1), lParam);
+            Thread.Sleep(20);
+            PostMouseMessage(hwnd, DesktopNative.WmLButtonUp, IntPtr.Zero, lParam);
+        }
+
+        private static void PostMouseMessage(
+            IntPtr hwnd,
+            uint message,
+            IntPtr wParam,
+            IntPtr lParam)
+        {
+            if (!DesktopNative.PostMessage(hwnd, message, wParam, lParam))
+            {
+                throw new AgentOperationException(
+                    "background_not_supported",
+                    "目标窗口拒绝后台鼠标消息。");
+            }
+        }
+
+        private static IntPtr GetElementHandle(AutomationElement element)
+        {
+            try
+            {
+                var handle = element.Current.NativeWindowHandle;
+                if (handle != 0)
+                {
+                    return new IntPtr(handle);
+                }
+            }
+            catch (Exception)
+            {
+                // 部分元素读取 NativeWindowHandle 会失败，继续退回顶层窗口。
+            }
+
+            var topLevel = GetTopLevelWindowHandle(element);
+            return topLevel == 0 ? IntPtr.Zero : new IntPtr(topLevel);
+        }
+
+        public static object WriteTextBackground(Dictionary<string, object> args)
+        {
+            var element = ResolveElement(args);
+            var text = GetString(args, "text", true);
+            var warning = GetMinimizedWarning(
+                new IntPtr(GetTopLevelWindowHandle(element)));
+            try
+            {
+                ValuePattern value;
+                if (TryGetPattern(element, ValuePattern.Pattern, out value))
+                {
+                    if (value.Current.IsReadOnly)
+                    {
+                        throw new AgentOperationException("read_only", "元素的值是只读的。");
+                    }
+
+                    value.SetValue(text);
+                    var valueResult = new Dictionary<string, object>
+                    {
+                        { "elementId", GetCachedId(element) },
+                        { "delivery", "background" },
+                        { "method", "valuePattern" },
+                        { "ok", true }
+                    };
+                    if (warning != null)
+                    {
+                        valueResult["warning"] = warning;
+                    }
+
+                    return valueResult;
+                }
+            }
+            catch (AgentOperationException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                throw MapException(exception, "后台写入元素值失败。");
+            }
+
+            var hwnd = GetElementHandle(element);
+            if (hwnd == IntPtr.Zero)
+            {
+                throw new AgentOperationException(
+                    "background_not_supported",
+                    "元素没有可用于后台输入的窗口句柄。");
+            }
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var character = text[i];
+                if (character == '\r' || character == '\n' || character == '\t')
+                {
+                    continue;
+                }
+
+                if (character < 0x20 || character > 0x7E)
+                {
+                    throw new AgentOperationException(
+                        "background_not_supported",
+                        "该元素不支持 UIA ValuePattern，后台 PostMessage 只能可靠输入 ASCII；"
+                        + "中文/Unicode 请改用前台输入或支持 ValuePattern 的元素。");
+                }
+            }
+
+            for (var i = 0; i < text.Length; i++)
+            {
+                var source = text[i];
+                // CRLF 只投递一次换行。
+                if (source == '\r' && i + 1 < text.Length && text[i + 1] == '\n')
+                {
+                    i++;
+                }
+
+                var character = source == '\n' ? '\r' : source;
+                if (!DesktopNative.PostMessage(
+                        hwnd,
+                        DesktopNative.WmChar,
+                        new IntPtr(character),
+                        IntPtr.Zero))
+                {
+                    throw new AgentOperationException(
+                        "background_not_supported",
+                        "目标窗口拒绝后台文本消息。");
+                }
+            }
+
+            var result = new Dictionary<string, object>
+            {
+                { "elementId", GetCachedId(element) },
+                { "delivery", "background" },
+                { "method", "postMessage" },
+                { "length", text.Length },
+                { "ok", true }
+            };
+            if (warning != null)
+            {
+                result["warning"] = warning;
+            }
+
+            return result;
         }
 
         private static bool IsSameOrDescendant(
@@ -884,6 +1436,21 @@ namespace DesktopTwinSessionAgent
                     _lastCacheCleanupUtc = now;
                 }
 
+                // UIA 每次遍历可能返回不同的 AutomationElement 包装对象，
+                // 但 RuntimeId 对同一 UI 元素稳定。优先按 RuntimeId 复用 ID，
+                // 让 observe 返回的 ref 在多次读取之间保持稳定。
+                var runtimeKey = GetRuntimeKey(element);
+                int existingId;
+                CacheEntry existing;
+                if (runtimeKey != null
+                    && RuntimeIndex.TryGetValue(runtimeKey, out existingId)
+                    && ElementCache.TryGetValue(existingId, out existing)
+                    && existing.ExpiresUtc > now)
+                {
+                    existing.ExpiresUtc = now + CacheLifetime;
+                    return existingId;
+                }
+
                 _nextElementId++;
                 if (_nextElementId > ElementSequenceMask)
                 {
@@ -897,6 +1464,7 @@ namespace DesktopTwinSessionAgent
                     while (_instanceTag == previousTag);
 
                     ElementCache.Clear();
+                    RuntimeIndex.Clear();
                     _nextElementId = 1;
                 }
 
@@ -904,9 +1472,59 @@ namespace DesktopTwinSessionAgent
                 ElementCache[elementId] = new CacheEntry
                 {
                     Element = element,
-                    ExpiresUtc = DateTime.UtcNow + CacheLifetime
+                    ExpiresUtc = DateTime.UtcNow + CacheLifetime,
+                    RuntimeKey = runtimeKey
                 };
+                if (runtimeKey != null)
+                {
+                    RuntimeIndex[runtimeKey] = elementId;
+                }
+
                 return elementId;
+            }
+        }
+
+        private static string GetRuntimeKey(AutomationElement element)
+        {
+            try
+            {
+                var runtimeId = element.GetRuntimeId();
+                if (runtimeId == null || runtimeId.Length == 0)
+                {
+                    return null;
+                }
+
+                return string.Join(
+                    ".",
+                    Array.ConvertAll(
+                        runtimeId,
+                        value => value.ToString(CultureInfo.InvariantCulture)));
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static void RemoveCachedEntry(int elementId)
+        {
+            CacheEntry entry;
+            if (!ElementCache.TryGetValue(elementId, out entry))
+            {
+                return;
+            }
+
+            ElementCache.Remove(elementId);
+            if (entry.RuntimeKey == null)
+            {
+                return;
+            }
+
+            int indexedId;
+            if (RuntimeIndex.TryGetValue(entry.RuntimeKey, out indexedId)
+                && indexedId == elementId)
+            {
+                RuntimeIndex.Remove(entry.RuntimeKey);
             }
         }
 
@@ -914,6 +1532,14 @@ namespace DesktopTwinSessionAgent
         {
             lock (Sync)
             {
+                var runtimeKey = GetRuntimeKey(element);
+                int existingId;
+                if (runtimeKey != null
+                    && RuntimeIndex.TryGetValue(runtimeKey, out existingId))
+                {
+                    return existingId;
+                }
+
                 foreach (var pair in ElementCache)
                 {
                     if (ReferenceEquals(pair.Value.Element, element))
@@ -939,7 +1565,7 @@ namespace DesktopTwinSessionAgent
 
             foreach (var key in expired)
             {
-                ElementCache.Remove(key);
+                RemoveCachedEntry(key);
             }
 
             // 只有插入需要腾空间时才淘汰未过期条目；查询已有 ID 不能把活条目删掉。
@@ -964,7 +1590,7 @@ namespace DesktopTwinSessionAgent
                         break;
                     }
 
-                    ElementCache.Remove(oldestKey);
+                    RemoveCachedEntry(oldestKey);
                 }
             }
         }
@@ -1095,6 +1721,28 @@ namespace DesktopTwinSessionAgent
             }
 
             return value;
+        }
+
+        private static bool GetBool(
+            Dictionary<string, object> args,
+            string name,
+            bool defaultValue)
+        {
+            if (!args.ContainsKey(name) || args[name] == null)
+            {
+                return defaultValue;
+            }
+
+            var value = args[name];
+            if (value is bool)
+            {
+                return (bool)value;
+            }
+
+            bool parsed;
+            return bool.TryParse(Convert.ToString(value), out parsed)
+                ? parsed
+                : defaultValue;
         }
 
         private static int GetInt(

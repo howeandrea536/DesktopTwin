@@ -272,7 +272,11 @@ public partial class MainWindowViewModel : ObservableObject
 
         // 分身内的热键代理：Console 侧的热键在焦点进分身画面后会失效，
         // 必须由分身会话里的这个代理接住，再回头通知主端执行切换。
-        _sessionAgent = new SessionAgentService(Dispatcher.CurrentDispatcher);
+        _sessionAgent = new SessionAgentService(
+            Dispatcher.CurrentDispatcher,
+            controlPipeProvider: () => _settings.Current.Mcp.Enabled
+                ? _settings.Current.Mcp.PipeName
+                : null);
         _sessionAgent.SwitchRequested += OnSessionAgentSwitchRequested;
         _sessionAgent.ElevationFallback += OnSessionAgentElevationFallback;
 
@@ -1408,6 +1412,26 @@ public partial class MainWindowViewModel : ObservableObject
                 Locale.Get("Notify.McpFailed.Title"),
                 "MCP 已启动，但分身控制通道安装失败。",
                 notifyUser: true);
+        }
+
+        // 应用启动时如果分身会话已经存在，启动预检不会再次执行；此时必须补一次
+        // 代理参数同步，否则看门狗重启代理时可能拿不到 MCP 控制管道。
+        if (mcpApplied && McpEnabled && _childSessionService.HasActiveChildSession())
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (!SyncSessionAgent(startInChildSession: true))
+                    {
+                        AppLog.Warn("启动时补做分身端参数同步未完成。");
+                    }
+                }
+                catch (Exception exception)
+                {
+                    AppLog.Warn("启动时补做分身端参数同步失败。", exception);
+                }
+            });
         }
     }
 
