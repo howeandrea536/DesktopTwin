@@ -200,6 +200,12 @@ public partial class MainWindowViewModel : ObservableObject
     private bool _allowMcpElevated;
 
     [ObservableProperty]
+    private bool _allowRdpScreenshot;
+
+    [ObservableProperty]
+    private bool _mcpTextOnly;
+
+    [ObservableProperty]
     [NotifyCanExecuteChangedFor(nameof(CopyMcpClientConfigCommand))]
     private bool _isMcpListening;
 
@@ -241,6 +247,8 @@ public partial class MainWindowViewModel : ObservableObject
             settings.Current.Automation.AutoFillCredentialDialogEnabled;
         _hasAutoLoginPassword = childSessionService.AutoLogin?.HasStoredPassword == true;
         _mcpEnabled = settings.Current.Mcp.Enabled;
+        _allowRdpScreenshot = settings.Current.Mcp.AllowRdpScreenshot;
+        _mcpTextOnly = settings.Current.Mcp.TextOnly;
         AllowMcpElevated = McpTokenStore.TryReadState().AllowElevated;
 
         // 管道名/端口仍保存在设置里；访问令牌改放管理员 ACL 保护的独立文件。
@@ -272,7 +280,11 @@ public partial class MainWindowViewModel : ObservableObject
 
         // 分身内的热键代理：Console 侧的热键在焦点进分身画面后会失效，
         // 必须由分身会话里的这个代理接住，再回头通知主端执行切换。
-        _sessionAgent = new SessionAgentService(Dispatcher.CurrentDispatcher);
+        _sessionAgent = new SessionAgentService(
+            Dispatcher.CurrentDispatcher,
+            controlPipeProvider: () => _settings.Current.Mcp.Enabled
+                ? _settings.Current.Mcp.PipeName
+                : null);
         _sessionAgent.SwitchRequested += OnSessionAgentSwitchRequested;
         _sessionAgent.ElevationFallback += OnSessionAgentElevationFallback;
 
@@ -1167,6 +1179,28 @@ public partial class MainWindowViewModel : ObservableObject
     }
 
     /// <summary>
+    /// 切换是否允许 MCP 使用宿主侧 RDP 截图（含 auto 模式的 RDP 回退）。
+    /// </summary>
+    [RelayCommand]
+    private void ToggleMcpAllowRdpScreenshot()
+    {
+        AllowRdpScreenshot = !AllowRdpScreenshot;
+        _settings.Current.Mcp.AllowRdpScreenshot = AllowRdpScreenshot;
+        _settings.SaveSoon();
+    }
+
+    /// <summary>
+    /// 切换纯文本模式：MCP 不再返回截图图像，但保留 UIA、窗口和动作结果。
+    /// </summary>
+    [RelayCommand]
+    private void ToggleMcpTextOnly()
+    {
+        McpTextOnly = !McpTextOnly;
+        _settings.Current.Mcp.TextOnly = McpTextOnly;
+        _settings.SaveSoon();
+    }
+
+    /// <summary>
     /// 切换是否自动允许 MCP 提权操作；值保存在受保护的令牌文件中。
     /// </summary>
     [RelayCommand]
@@ -1433,6 +1467,26 @@ public partial class MainWindowViewModel : ObservableObject
                 Locale.Get("Notify.McpFailed.Title"),
                 "MCP 已启动，但分身控制通道安装失败。",
                 notifyUser: true);
+        }
+
+        // 应用启动时如果分身会话已经存在，启动预检不会再次执行；此时必须补一次
+        // 代理参数同步，否则看门狗重启代理时可能拿不到 MCP 控制管道。
+        if (mcpApplied && McpEnabled && _childSessionService.HasActiveChildSession())
+        {
+            _ = Task.Run(() =>
+            {
+                try
+                {
+                    if (!SyncSessionAgent(startInChildSession: true))
+                    {
+                        AppLog.Warn("启动时补做分身端参数同步未完成。");
+                    }
+                }
+                catch (Exception exception)
+                {
+                    AppLog.Warn("启动时补做分身端参数同步失败。", exception);
+                }
+            });
         }
     }
 
@@ -2234,7 +2288,10 @@ public partial class MainWindowViewModel : ObservableObject
                     _mcpAccessToken,
                     settings.Port,
                     () => _settings.Current.Mcp.PipeName,
-                    hostController: hostController);
+                    hostController: hostController,
+                    textOnly: settings.TextOnly,
+                    textOnlyProvider: () => _settings.Current.Mcp.TextOnly,
+                    allowRdpScreenshotProvider: () => _settings.Current.Mcp.AllowRdpScreenshot);
                 _mcpServer.Start();
             }
 
@@ -3237,6 +3294,14 @@ public partial class MainWindowViewModel : ObservableObject
                 }
 
                 Interlocked.Exchange(ref _lastAgentStartTicks, now);
+
+                // 进程还在但控制心跳过期：允许结束旧进程并重启，避免控制线程卡死后
+                // 一直跳过重启导致 MCP 永久超时。
+                if (!_sessionAgent.NeedsRestart && _sessionAgent.ShouldRestartUnresponsiveAgent())
+                {
+                    AppLog.Warn("分身端控制心跳过期，准备重启代理。");
+                    _sessionAgent.RequestRestart();
+                }
 
                 // 进程还在就别再拉一个：新代理抢不到互斥体会立刻退出，除了多一条日志什么也做不到。
                 if (!_sessionAgent.NeedsRestart && _sessionAgent.HasLiveAgentProcess())

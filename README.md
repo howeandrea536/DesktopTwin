@@ -163,7 +163,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File build/build.ps1
 | 自动登录 | 可选。保存密码到系统凭证管理器，连接时静默认证；保存时可当场验证凭据 |
 | 界面语言 | 内置简体中文；同目录放一个 `<程序名>.lng` 即可换成别的语言 |
 
-MCP 的启用方式、客户端配置、32 个工具、隔离边界和排查方法见 [docs/mcp.md](docs/mcp.md)。
+MCP 的启用方式、客户端配置、44 个工具、隔离边界和排查方法见 [docs/mcp.md](docs/mcp.md)。
 
 ---
 

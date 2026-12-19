@@ -63,6 +63,7 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
     private const int MaxRequestBytes = 8 * 1024 * 1024;
     private const int MaxResponseBytes = 64 * 1024 * 1024;
     private const int ChallengeBytes = 32;
+    private const string CancelPipeSuffix = ".cancel";
     private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
 
     /// <inheritdoc />
@@ -73,13 +74,15 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
         CancellationToken cancellationToken)
     {
         var requestId = Guid.NewGuid().ToString("N");
+        var deadlineMs = DeadlineMillisecondsFor(operation);
         var request = new JsonObject
         {
             ["id"] = requestId,
             ["op"] = operation,
             ["args"] = arguments.ValueKind == JsonValueKind.Object
                 ? JsonNode.Parse(arguments.GetRawText())
-                : new JsonObject()
+                : new JsonObject(),
+            ["deadlineMs"] = deadlineMs
         };
 
         var payload = JsonSerializer.SerializeToUtf8Bytes(request);
@@ -88,6 +91,9 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
             return McpAgentResult.Failure("request_too_large", "工具参数超过 8 MiB 限制。");
         }
 
+        using var requestDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        requestDeadline.CancelAfter(deadlineMs);
+        var requestWriteStarted = false;
         try
         {
             using var pipe = new NamedPipeClientStream(
@@ -104,11 +110,12 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
             var frame = new byte[4 + payload.Length];
             BinaryPrimitives.WriteInt32LittleEndian(frame, payload.Length);
             payload.CopyTo(frame.AsSpan(4));
-            await pipe.WriteAsync(frame, cancellationToken).ConfigureAwait(false);
-            await pipe.FlushAsync(cancellationToken).ConfigureAwait(false);
+            requestWriteStarted = true;
+            await pipe.WriteAsync(frame, requestDeadline.Token).ConfigureAwait(false);
+            await pipe.FlushAsync(requestDeadline.Token).ConfigureAwait(false);
 
             var lengthBuffer = new byte[4];
-            await ReadExactAsync(pipe, lengthBuffer, cancellationToken).ConfigureAwait(false);
+            await ReadExactAsync(pipe, lengthBuffer, requestDeadline.Token).ConfigureAwait(false);
             var responseLength = BinaryPrimitives.ReadInt32LittleEndian(lengthBuffer);
             if (responseLength <= 0 || responseLength > MaxResponseBytes)
             {
@@ -118,7 +125,7 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
             }
 
             var responseBytes = new byte[responseLength];
-            await ReadExactAsync(pipe, responseBytes, cancellationToken).ConfigureAwait(false);
+            await ReadExactAsync(pipe, responseBytes, requestDeadline.Token).ConfigureAwait(false);
 
             var envelope = JsonSerializer.Deserialize<AgentResponseEnvelope>(responseBytes);
             if (envelope is null)
@@ -144,14 +151,38 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
 
             return McpAgentResult.Success(envelope.Result.Clone());
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested
+                                                  && !requestDeadline.IsCancellationRequested)
         {
             return McpAgentResult.Failure(
                 "agent_timeout",
                 "连接分身代理超时。请确认分身已登录，且代理正在运行。");
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            if (!requestWriteStarted)
+            {
+                return McpAgentResult.Failure(
+                    "agent_timeout",
+                    "分身代理执行超时，请求尚未发送。");
+            }
+
+            var cancelSent = await TryCancelRemoteAsync(pipeName, requestId).ConfigureAwait(false);
+            return McpAgentResult.Failure(
+                "agent_timeout",
+                cancelSent
+                    ? "分身代理执行超时，已发送取消通知。"
+                    : "分身代理执行超时，未能发送取消通知。");
+        }
         catch (OperationCanceledException)
         {
+            // 宿主取消/超时时尽力通知代理停止当前操作；请求尚未开始写入时
+            // 代理端没有可取消的请求，也不额外等待取消连接。
+            if (requestWriteStarted)
+            {
+                await TryCancelRemoteAsync(pipeName, requestId).ConfigureAwait(false);
+            }
+
             throw;
         }
         catch (Exception exception) when (exception is IOException
@@ -163,6 +194,78 @@ internal sealed class SessionAgentControlClient : IMcpAgentBridge
             return McpAgentResult.Failure(
                 "agent_unavailable",
                 "无法连接分身代理。请确认分身已登录并保持运行。");
+        }
+    }
+
+    private static int DeadlineMillisecondsFor(string operation)
+    {
+        switch (operation)
+        {
+            case "desktop_keyboard_key":
+            case "desktop_keyboard_hotkey":
+            case "desktop_keyboard_type":
+            case "desktop_mouse_click":
+            case "desktop_mouse_button":
+            case "desktop_mouse_scroll":
+            case "desktop_window_focus":
+            case "desktop_window_close":
+            case "desktop_clipboard_read":
+            case "desktop_clipboard_write":
+                return 25000;
+            case "desktop_mouse_drag":
+            case "desktop_mouse_move":
+            case "desktop_process_launch":
+            case "desktop_process_kill":
+            case "desktop_process_kill_tree":
+                return 20000;
+            case "desktop_uia_tree":
+            case "desktop_uia_focused":
+            case "desktop_uia_find":
+            case "desktop_uia_get":
+            case "desktop_uia_invoke":
+            case "desktop_uia_set_value":
+            case "desktop_uia_get_text":
+            case "desktop_uia_state":
+            case "desktop_get_focus_state":
+                return 15000;
+            default:
+                return 120000;
+        }
+    }
+
+    private static async Task<bool> TryCancelRemoteAsync(string pipeName, string requestId)
+    {
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            // 取消请求走独立监听管道，不受主控制管道的 16 个普通请求
+            // 连接/执行名额影响；认证仍使用原控制管道名作为 HMAC 密钥。
+            using var pipe = new NamedPipeClientStream(
+                ".",
+                pipeName + CancelPipeSuffix,
+                PipeDirection.InOut,
+                PipeOptions.Asynchronous);
+            await pipe.ConnectAsync(timeout.Token).ConfigureAwait(false);
+            await AuthenticateAsync(pipe, pipeName, timeout.Token).ConfigureAwait(false);
+            var request = new JsonObject
+            {
+                ["id"] = Guid.NewGuid().ToString("N"),
+                ["op"] = "desktop_cancel_request",
+                ["args"] = new JsonObject { ["id"] = requestId },
+                ["deadlineMs"] = 2000
+            };
+            var payload = JsonSerializer.SerializeToUtf8Bytes(request);
+            var frame = new byte[4 + payload.Length];
+            BinaryPrimitives.WriteInt32LittleEndian(frame, payload.Length);
+            payload.CopyTo(frame.AsSpan(4));
+            await pipe.WriteAsync(frame, timeout.Token).ConfigureAwait(false);
+            await pipe.FlushAsync(timeout.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception)
+        {
+            // 取消通知是 best-effort，不覆盖原始取消异常。
+            return false;
         }
     }
 

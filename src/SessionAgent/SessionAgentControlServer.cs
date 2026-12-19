@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -34,18 +35,81 @@ namespace DesktopTwinSessionAgent
         private const int HandshakeTimeoutMilliseconds = 15000;
         private const int FrameTimeoutMilliseconds = 15000;
         private const int MaxPendingUiaTasks = 2;
+        private const int UiaCooldownMilliseconds = 15000;
+        private const int MaxConcurrentConnections = 16;
+        // 普通请求占满 16 个执行名额后允许额外连接快速返回 input_busy；取消请求
+        // 不走这条管道，避免被正在认证或读取请求帧的普通连接占住容量。
+        private const int MaxQueuedOrdinaryConnections = 4;
+        private const int MaxConnectionHandlers = MaxConcurrentConnections + MaxQueuedOrdinaryConnections;
+        private const int MaxConcurrentCancelConnections = 8;
+        private const int MaxPendingCancellations = 64;
+        private const long PendingCancellationLifetimeTicks = 30L * TimeSpan.TicksPerSecond;
+        private const string CancelPipeSuffix = ".cancel";
+        private const int InputQueueCapacity = 16;
+        private const int ControlHeartbeatIntervalMilliseconds = 2000;
+        private const int ControlHeartbeatStallMilliseconds = 45000;
+        private const int DefaultControlDeadlineMilliseconds = 200000;
         private static int _pendingUiaTasks;
+        private static long _uiaUnhealthyUntil;
         private readonly string _pipeName;
+        private readonly string _controlHeartbeatPath;
         private readonly int _hostSessionId;
         private readonly Action<string> _log;
         private readonly bool _requireElevatedClient;
         private readonly SecurityIdentifier _expectedUserSid;
+        private readonly object _requestLock = new object();
+        private readonly Dictionary<string, RequestContext> _activeRequests =
+            new Dictionary<string, RequestContext>(StringComparer.Ordinal);
+        private readonly Dictionary<string, long> _pendingCancellations =
+            new Dictionary<string, long>(StringComparer.Ordinal);
+        private readonly BlockingCollection<InputWorkItem> _inputQueue =
+            new BlockingCollection<InputWorkItem>(InputQueueCapacity);
+        private int _connectionHandlers;
+        private int _ordinaryHandlers;
+        private int _cancelConnectionHandlers;
+        private long _inputTaskStartedTicks;
+        private volatile bool _listenerReady;
+        private readonly string _cancelPipeName;
         private Thread _thread;
+        private Thread _cancelThread;
+        private Thread _inputThread;
+        private Thread _heartbeatThread;
+
+        private sealed class RequestContext
+        {
+            public string Id;
+
+            public long StartedTicks;
+
+            public long DeadlineTicks;
+
+            public readonly CancellationTokenSource Cancellation = new CancellationTokenSource();
+        }
+
+        private sealed class InputWorkItem
+        {
+            public string Operation;
+
+            public Dictionary<string, object> Arguments;
+
+            public CancellationToken Token;
+
+            public long DeadlineTicks;
+
+            public volatile bool Abandoned;
+
+            public readonly ManualResetEventSlim Done = new ManualResetEventSlim(false);
+
+            public object Result;
+
+            public Exception Error;
+        }
 
         public SessionAgentControlServer(
             string pipeName,
             int hostSessionId,
-            Action<string> log)
+            Action<string> log,
+            string controlHeartbeatPath)
         {
             if (String.IsNullOrWhiteSpace(pipeName) || pipeName.Length > 200)
             {
@@ -58,6 +122,8 @@ namespace DesktopTwinSessionAgent
             }
 
             _pipeName = pipeName;
+            _cancelPipeName = pipeName + CancelPipeSuffix;
+            _controlHeartbeatPath = controlHeartbeatPath ?? String.Empty;
             _hostSessionId = hostSessionId;
             _log = log;
             _expectedUserSid = WindowsIdentity.GetCurrent().User;
@@ -83,6 +149,26 @@ namespace DesktopTwinSessionAgent
                 return;
             }
 
+            _inputThread = new Thread(InputWorkerLoop);
+            _inputThread.IsBackground = true;
+            _inputThread.Name = "DesktopTwin MCP input";
+            _inputThread.SetApartmentState(ApartmentState.STA);
+            _inputThread.Start();
+
+            if (!String.IsNullOrWhiteSpace(_controlHeartbeatPath))
+            {
+                _heartbeatThread = new Thread(ControlHeartbeatLoop);
+                _heartbeatThread.IsBackground = true;
+                _heartbeatThread.Name = "DesktopTwin MCP control heartbeat";
+                _heartbeatThread.Start();
+            }
+
+            _cancelThread = new Thread(RunCancelListener);
+            _cancelThread.IsBackground = true;
+            _cancelThread.Name = "DesktopTwin MCP cancel listener";
+            _cancelThread.SetApartmentState(ApartmentState.STA);
+            _cancelThread.Start();
+
             _thread = new Thread(Run);
             _thread.IsBackground = true;
             _thread.Name = "DesktopTwin MCP control";
@@ -94,23 +180,244 @@ namespace DesktopTwinSessionAgent
         {
             while (true)
             {
+                NamedPipeServerStream pipe = null;
                 try
                 {
-                    using (var pipe = CreatePipe())
+                    if (Interlocked.CompareExchange(ref _connectionHandlers, 0, 0)
+                        >= MaxConnectionHandlers)
                     {
-                        pipe.WaitForConnection();
-                        HandleConnection(pipe);
+                        Thread.Sleep(50);
+                        continue;
                     }
+
+                    pipe = CreatePipe();
+                    // 只有接收循环真正建立监听管道后才允许刷新控制心跳；
+                    // CreatePipe 持续失败时宿主不能把代理误判为控制通道在线。
+                    _listenerReady = true;
+                    pipe.WaitForConnection();
+                    var accepted = pipe;
+                    pipe = null;
+                    Interlocked.Increment(ref _connectionHandlers);
+                    var handler = new Thread(delegate()
+                    {
+                        try
+                        {
+                            HandleConnection(accepted);
+                        }
+                        catch (Exception exception)
+                        {
+                            Log("控制管道连接失败: " + exception.Message);
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                accepted.Dispose();
+                            }
+                            catch (Exception)
+                            {
+                            }
+
+                            Interlocked.Decrement(ref _connectionHandlers);
+                        }
+                    });
+                    handler.IsBackground = true;
+                    handler.Name = "DesktopTwin MCP connection";
+                    handler.Start();
                 }
                 catch (Exception exception)
                 {
+                    _listenerReady = false;
+                    if (pipe != null)
+                    {
+                        try
+                        {
+                            pipe.Dispose();
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+
                     Log("控制管道连接失败: " + exception.Message);
                     Thread.Sleep(500);
                 }
             }
         }
 
+        private void RunCancelListener()
+        {
+            while (true)
+            {
+                NamedPipeServerStream pipe = null;
+                try
+                {
+                    if (Interlocked.CompareExchange(ref _cancelConnectionHandlers, 0, 0)
+                        >= MaxConcurrentCancelConnections)
+                    {
+                        Thread.Sleep(20);
+                        continue;
+                    }
+
+                    pipe = CreatePipe(_cancelPipeName, MaxConcurrentCancelConnections + 2);
+                    pipe.WaitForConnection();
+                    var accepted = pipe;
+                    pipe = null;
+                    Interlocked.Increment(ref _cancelConnectionHandlers);
+                    var handler = new Thread(delegate()
+                    {
+                        try
+                        {
+                            HandleConnection(accepted, cancelPipeOnly: true);
+                        }
+                        catch (Exception exception)
+                        {
+                            Log("取消控制管道连接失败: " + exception.Message);
+                        }
+                        finally
+                        {
+                            try
+                            {
+                                accepted.Dispose();
+                            }
+                            catch (Exception)
+                            {
+                            }
+
+                            Interlocked.Decrement(ref _cancelConnectionHandlers);
+                        }
+                    });
+                    handler.IsBackground = true;
+                    handler.Name = "DesktopTwin MCP cancel connection";
+                    handler.Start();
+                }
+                catch (Exception exception)
+                {
+                    if (pipe != null)
+                    {
+                        try
+                        {
+                            pipe.Dispose();
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+
+                    Log("取消控制管道监听失败: " + exception.Message);
+                    Thread.Sleep(250);
+                }
+            }
+        }
+
+        private void ControlHeartbeatLoop()
+        {
+            while (true)
+            {
+                try
+                {
+                    if (IsControlHealthy())
+                    {
+                        WriteControlHeartbeat();
+                    }
+                }
+                catch (Exception exception)
+                {
+                    Log("写控制心跳失败: " + exception.Message);
+                }
+
+                Thread.Sleep(ControlHeartbeatIntervalMilliseconds);
+            }
+        }
+
+        private bool IsControlHealthy()
+        {
+            if (!_listenerReady)
+            {
+                return false;
+            }
+
+            var now = Stopwatch.GetTimestamp();
+            var stallTicks = (long)(ControlHeartbeatStallMilliseconds
+                                    * (double)Stopwatch.Frequency / 1000.0);
+            var inputStarted = Interlocked.Read(ref _inputTaskStartedTicks);
+            if (inputStarted > 0 && now - inputStarted > stallTicks)
+            {
+                return false;
+            }
+
+            lock (_requestLock)
+            {
+                foreach (var request in _activeRequests.Values)
+                {
+                    if (now - request.StartedTicks > stallTicks)
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private void WriteControlHeartbeat()
+        {
+            long now = (long)(DateTime.UtcNow
+                              - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            var temporary = _controlHeartbeatPath + "."
+                            + Process.GetCurrentProcess().Id + ".tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(_controlHeartbeatPath));
+                File.WriteAllText(
+                    temporary,
+                    now.ToString(CultureInfo.InvariantCulture),
+                    new UTF8Encoding(false));
+                if (File.Exists(_controlHeartbeatPath))
+                {
+                    File.Replace(temporary, _controlHeartbeatPath, null);
+                }
+                else
+                {
+                    File.Move(temporary, _controlHeartbeatPath);
+                }
+            }
+            catch (IOException)
+            {
+                try
+                {
+                    if (File.Exists(_controlHeartbeatPath))
+                    {
+                        File.Delete(_controlHeartbeatPath);
+                    }
+
+                    File.Move(temporary, _controlHeartbeatPath);
+                }
+                catch (Exception)
+                {
+                }
+            }
+            finally
+            {
+                try
+                {
+                    if (File.Exists(temporary))
+                    {
+                        File.Delete(temporary);
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+        }
+
         private NamedPipeServerStream CreatePipe()
+        {
+            return CreatePipe(_pipeName, MaxConnectionHandlers);
+        }
+
+        private NamedPipeServerStream CreatePipe(string pipeName, int maxServerInstances)
         {
             var security = new PipeSecurity();
             security.SetAccessRuleProtection(true, false);
@@ -145,9 +452,9 @@ namespace DesktopTwinSessionAgent
             }
 
             return new NamedPipeServerStream(
-                _pipeName,
+                pipeName,
                 PipeDirection.InOut,
-                1,
+                maxServerInstances,
                 PipeTransmissionMode.Byte,
                 PipeOptions.Asynchronous,
                 0,
@@ -155,7 +462,21 @@ namespace DesktopTwinSessionAgent
                 security);
         }
 
-        private void HandleConnection(NamedPipeServerStream pipe)
+        private bool TryAcquireOrdinaryConnection()
+        {
+            // 取消请求走独立管道；主控制管道仍限制普通请求最多 16 个同时执行，
+            // 超出后明确拒绝，避免无界堆积。
+            var active = Interlocked.Increment(ref _ordinaryHandlers);
+            if (active <= MaxConcurrentConnections)
+            {
+                return true;
+            }
+
+            Interlocked.Decrement(ref _ordinaryHandlers);
+            return false;
+        }
+
+        private void HandleConnection(NamedPipeServerStream pipe, bool cancelPipeOnly = false)
         {
             if (SessionAgentTokenHelper.IdentityCompromised)
             {
@@ -197,11 +518,111 @@ namespace DesktopTwinSessionAgent
             request.TryGetValue("id", out idObject);
             var id = idObject == null ? null : Convert.ToString(idObject, CultureInfo.InvariantCulture);
             object result;
+            var ordinarySlot = false;
             try
             {
                 var operation = GetString(request, "op", true);
-                var arguments = GetDictionary(request, "args", false);
-                result = Execute(operation, arguments ?? new Dictionary<string, object>());
+                var arguments = GetDictionary(request, "args", false)
+                                ?? new Dictionary<string, object>();
+                var isCancellation = String.Equals(
+                    operation,
+                    "desktop_cancel_request",
+                    StringComparison.Ordinal);
+                if (cancelPipeOnly && !isCancellation)
+                {
+                    WriteError(
+                        pipe,
+                        serializer,
+                        id,
+                        "invalid_request",
+                        "取消控制管道只接受 desktop_cancel_request。");
+                    return;
+                }
+
+                if (!isCancellation)
+                {
+                    if (!TryAcquireOrdinaryConnection())
+                    {
+                        WriteError(
+                            pipe,
+                            serializer,
+                            id,
+                            "input_busy",
+                            "分身代理普通控制连接已满，请稍后重试。");
+                        return;
+                    }
+
+                    ordinarySlot = true;
+                }
+
+                if (isCancellation)
+                {
+                    var targetId = GetString(arguments, "id", true);
+                    result = new Dictionary<string, object>
+                    {
+                        { "cancelled", CancelActiveRequest(targetId) }
+                    };
+                }
+                else
+                {
+                    var context = new RequestContext
+                    {
+                        Id = id,
+                        StartedTicks = Stopwatch.GetTimestamp(),
+                        DeadlineTicks = ResolveDeadlineTicks(request)
+                    };
+                    var cancelledBeforeRegistration = false;
+                    if (!String.IsNullOrEmpty(id))
+                    {
+                        lock (_requestLock)
+                        {
+                            long cancellationExpires;
+                            if (_pendingCancellations.TryGetValue(
+                                    id,
+                                    out cancellationExpires))
+                            {
+                                _pendingCancellations.Remove(id);
+                                cancelledBeforeRegistration =
+                                    cancellationExpires > DateTime.UtcNow.Ticks;
+                            }
+
+                            _activeRequests[id] = context;
+                        }
+
+                        if (cancelledBeforeRegistration)
+                        {
+                            try
+                            {
+                                context.Cancellation.Cancel();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                            }
+                        }
+                    }
+
+                    try
+                    {
+                        result = Execute(operation, arguments, context);
+                    }
+                    finally
+                    {
+                        if (!String.IsNullOrEmpty(id))
+                        {
+                            lock (_requestLock)
+                            {
+                                RequestContext existing;
+                                if (_activeRequests.TryGetValue(id, out existing)
+                                    && ReferenceEquals(existing, context))
+                                {
+                                    _activeRequests.Remove(id);
+                                }
+                            }
+                        }
+
+                        context.Cancellation.Dispose();
+                    }
+                }
             }
             catch (AgentOperationException exception)
             {
@@ -213,6 +634,13 @@ namespace DesktopTwinSessionAgent
                 Log("控制操作失败: " + exception);
                 WriteError(pipe, serializer, id, "internal_error", "分身代理执行操作时发生内部错误。");
                 return;
+            }
+            finally
+            {
+                if (ordinarySlot)
+                {
+                    Interlocked.Decrement(ref _ordinaryHandlers);
+                }
             }
 
             byte[] payload;
@@ -252,6 +680,97 @@ namespace DesktopTwinSessionAgent
                 MaxJsonLength = MaxResponseBytes,
                 RecursionLimit = 64
             };
+        }
+
+        private static long ResolveDeadlineTicks(Dictionary<string, object> request)
+        {
+            long milliseconds = DefaultControlDeadlineMilliseconds;
+            object raw;
+            if (request.TryGetValue("deadlineMs", out raw) && raw != null)
+            {
+                try
+                {
+                    var parsed = Convert.ToInt64(raw, CultureInfo.InvariantCulture);
+                    if (parsed > 0)
+                    {
+                        milliseconds = Math.Min(parsed, 1000000L);
+                    }
+                }
+                catch (Exception)
+                {
+                }
+            }
+
+            return Stopwatch.GetTimestamp()
+                   + (long)(milliseconds * (double)Stopwatch.Frequency / 1000.0);
+        }
+
+        private bool CancelActiveRequest(string id)
+        {
+            RequestContext context;
+            lock (_requestLock)
+            {
+                if (!_activeRequests.TryGetValue(id, out context))
+                {
+                    // 取消请求可能通过独立管道先于原请求登记到达；保留一个有界、
+                    // 会过期的早期取消标记，由原请求登记时原子消费。
+                    var now = DateTime.UtcNow.Ticks;
+                    PrunePendingCancellationsLocked(now);
+                    if (_pendingCancellations.Count >= MaxPendingCancellations)
+                    {
+                        string oldestKey = null;
+                        long oldestExpiry = long.MaxValue;
+                        foreach (var pair in _pendingCancellations)
+                        {
+                            if (pair.Value < oldestExpiry)
+                            {
+                                oldestExpiry = pair.Value;
+                                oldestKey = pair.Key;
+                            }
+                        }
+
+                        if (oldestKey != null)
+                        {
+                            _pendingCancellations.Remove(oldestKey);
+                        }
+                    }
+
+                    _pendingCancellations[id] = now + PendingCancellationLifetimeTicks;
+                    return true;
+                }
+            }
+
+            try
+            {
+                context.Cancellation.Cancel();
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        private void PrunePendingCancellationsLocked(long now)
+        {
+            if (_pendingCancellations.Count == 0)
+            {
+                return;
+            }
+
+            var expired = new List<string>();
+            foreach (var pair in _pendingCancellations)
+            {
+                if (pair.Value <= now)
+                {
+                    expired.Add(pair.Key);
+                }
+            }
+
+            for (var i = 0; i < expired.Count; i++)
+            {
+                _pendingCancellations.Remove(expired[i]);
+            }
         }
 
         private bool IsAuthorizedClient(NamedPipeServerStream pipe)
@@ -466,46 +985,34 @@ namespace DesktopTwinSessionAgent
             }
         }
 
-        private object Execute(string operation, Dictionary<string, object> args)
+        private object Execute(string operation, Dictionary<string, object> args, RequestContext context)
         {
+            ThrowIfRequestStopped(context);
+            if (IsInputOperation(operation))
+            {
+                return RunInputOperation(operation, args, context);
+            }
+
             switch (operation)
             {
                 case "desktop_get_info":
                     return DesktopOperations.GetInfo();
                 case "desktop_screenshot":
                     return DesktopOperations.Screenshot(args);
-                case "desktop_mouse_move":
-                    return DesktopOperations.MouseMove(args);
-                case "desktop_mouse_click":
-                    return DesktopOperations.MouseClick(args);
-                case "desktop_mouse_drag":
-                    return DesktopOperations.MouseDrag(args);
-                case "desktop_mouse_scroll":
-                    return DesktopOperations.MouseScroll(args);
-                case "desktop_keyboard_text":
-                    return DesktopOperations.KeyboardText(args);
-                case "desktop_keyboard_key":
-                    return DesktopOperations.KeyboardKey(args);
-                case "desktop_keyboard_hotkey":
-                    return DesktopOperations.KeyboardHotkey(args);
-                case "desktop_list_windows":
+                case "desktop_window_list":
                     return DesktopOperations.ListWindows(args);
-                case "desktop_focus_window":
-                    return DesktopOperations.FocusWindow(args);
-                case "desktop_close_window":
-                    return DesktopOperations.CloseWindow(args);
-                case "desktop_list_processes":
+                case "desktop_process_list":
                     return DesktopOperations.ListProcesses(args);
-                case "desktop_launch_process":
+                case "desktop_process_launch":
                     return DesktopOperations.LaunchProcess(args);
-                case "desktop_kill_process":
+                case "desktop_process_kill":
                     return DesktopOperations.KillProcess(args);
-                case "desktop_clipboard_read":
-                    return DesktopOperations.ClipboardRead();
-                case "desktop_clipboard_write":
-                    return DesktopOperations.ClipboardWrite(args);
+                case "desktop_process_kill_tree":
+                    return DesktopOperations.KillProcessTree(args);
                 case "desktop_uia_tree":
                     return RunUiaWithTimeout(() => UiaOperations.Tree(args));
+                case "desktop_uia_focused":
+                    return RunUiaWithTimeout(() => UiaOperations.Focused(args));
                 case "desktop_uia_find":
                     return RunUiaWithTimeout(() => UiaOperations.Find(args));
                 case "desktop_uia_get":
@@ -516,16 +1023,233 @@ namespace DesktopTwinSessionAgent
                     return RunUiaWithTimeout(() => UiaOperations.SetValue(args));
                 case "desktop_uia_get_text":
                     return RunUiaWithTimeout(() => UiaOperations.GetText(args));
+                case "desktop_uia_state":
+                    return RunUiaWithTimeout(() => UiaOperations.State(args));
+                case "desktop_get_focus_state":
+                {
+                    var info = DesktopOperations.GetInfo();
+                    var focus = RunUiaWithTimeout(() => UiaOperations.Focused(args));
+                    return new Dictionary<string, object>
+                    {
+                        { "info", info },
+                        { "focus", focus }
+                    };
+                }
                 default:
                     throw new AgentOperationException("unknown_operation", "未知控制操作: " + operation);
             }
         }
 
-        private static object RunUiaWithTimeout(Func<object> action)
+        private static void ThrowIfRequestStopped(RequestContext context)
+        {
+            if (context == null)
+            {
+                return;
+            }
+
+            if (context.Cancellation.IsCancellationRequested)
+            {
+                throw new AgentOperationException("cancelled", "操作已取消。");
+            }
+
+            if (context.DeadlineTicks > 0
+                && Stopwatch.GetTimestamp() >= context.DeadlineTicks)
+            {
+                throw new AgentOperationException("operation_timeout", "操作超过截止时间。");
+            }
+        }
+
+        private static void ThrowIfInputItemStopped(InputWorkItem item)
+        {
+            if (item.Abandoned)
+            {
+                throw new AgentOperationException("cancelled", "操作已取消。");
+            }
+
+            if (item.Token.IsCancellationRequested)
+            {
+                throw new AgentOperationException("cancelled", "操作已取消。");
+            }
+
+            if (item.DeadlineTicks > 0
+                && Stopwatch.GetTimestamp() >= item.DeadlineTicks)
+            {
+                throw new AgentOperationException("operation_timeout", "操作超过截止时间。");
+            }
+        }
+
+        private static bool IsInputOperation(string operation)
+        {
+            switch (operation)
+            {
+                case "desktop_mouse_move":
+                case "desktop_mouse_click":
+                case "desktop_mouse_drag":
+                case "desktop_mouse_scroll":
+                case "desktop_mouse_button":
+                case "desktop_keyboard_type":
+                case "desktop_keyboard_key":
+                case "desktop_keyboard_hotkey":
+                case "desktop_window_focus":
+                case "desktop_window_close":
+                case "desktop_clipboard_read":
+                case "desktop_clipboard_write":
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        private object RunInputOperation(
+            string operation,
+            Dictionary<string, object> args,
+            RequestContext context)
+        {
+            var item = new InputWorkItem
+            {
+                Operation = operation,
+                Arguments = args,
+                Token = context == null ? CancellationToken.None : context.Cancellation.Token,
+                DeadlineTicks = context == null ? 0 : context.DeadlineTicks
+            };
+            if (!_inputQueue.TryAdd(item))
+            {
+                throw new AgentOperationException(
+                    "input_busy",
+                    "输入队列已满，请等待当前输入完成后再试。");
+            }
+
+            try
+            {
+                while (!item.Done.IsSet)
+                {
+                    ThrowIfRequestStopped(context);
+                    var waitMs = 50;
+                    if (context != null && context.DeadlineTicks > 0)
+                    {
+                        var remainingTicks = context.DeadlineTicks - Stopwatch.GetTimestamp();
+                        if (remainingTicks <= 0)
+                        {
+                            continue;
+                        }
+
+                        var remainingMs = (long)Math.Ceiling(
+                            remainingTicks * 1000.0 / Stopwatch.Frequency);
+                        if (remainingMs < waitMs)
+                        {
+                            waitMs = (int)Math.Max(1L, remainingMs);
+                        }
+                    }
+
+                    if (item.Done.Wait(waitMs))
+                    {
+                        break;
+                    }
+                }
+            }
+            catch
+            {
+                // 排队项仍可能留在队列里；标记放弃后由输入线程跳过，不能再访问
+                // 已随请求释放的 RequestContext/取消令牌源。
+                item.Abandoned = true;
+                throw;
+            }
+
+            if (item.Error != null)
+            {
+                var operationError = item.Error as AgentOperationException;
+                if (operationError != null)
+                {
+                    throw operationError;
+                }
+
+                throw new AgentOperationException(
+                    "input_failed",
+                    "输入操作失败: " + item.Error.Message);
+            }
+
+            return item.Result;
+        }
+
+        private void InputWorkerLoop()
+        {
+            foreach (var item in _inputQueue.GetConsumingEnumerable())
+            {
+                try
+                {
+                    ThrowIfInputItemStopped(item);
+                    Interlocked.Exchange(ref _inputTaskStartedTicks, Stopwatch.GetTimestamp());
+                    InputExecutionContext.Enter(item.Token, item.DeadlineTicks);
+                    try
+                    {
+                        item.Result = ExecuteInputOperation(item.Operation, item.Arguments);
+                    }
+                    finally
+                    {
+                        InputExecutionContext.Exit();
+                        Interlocked.Exchange(ref _inputTaskStartedTicks, 0);
+                    }
+                }
+                catch (Exception exception)
+                {
+                    item.Error = exception;
+                }
+                finally
+                {
+                    item.Done.Set();
+                }
+            }
+        }
+
+        private static object ExecuteInputOperation(
+            string operation,
+            Dictionary<string, object> args)
+        {
+            switch (operation)
+            {
+                case "desktop_mouse_move":
+                    return DesktopOperations.MouseMove(args);
+                case "desktop_mouse_click":
+                    return DesktopOperations.MouseClick(args);
+                case "desktop_mouse_drag":
+                    return DesktopOperations.MouseDrag(args);
+                case "desktop_mouse_scroll":
+                    return DesktopOperations.MouseScroll(args);
+                case "desktop_mouse_button":
+                    return DesktopOperations.MouseButton(args);
+                case "desktop_keyboard_type":
+                    return DesktopOperations.KeyboardText(args);
+                case "desktop_keyboard_key":
+                    return DesktopOperations.KeyboardKey(args);
+                case "desktop_keyboard_hotkey":
+                    return DesktopOperations.KeyboardHotkey(args);
+                case "desktop_window_focus":
+                    return DesktopOperations.FocusWindow(args);
+                case "desktop_window_close":
+                    return DesktopOperations.CloseWindow(args);
+                case "desktop_clipboard_read":
+                    return DesktopOperations.ClipboardRead();
+                case "desktop_clipboard_write":
+                    return DesktopOperations.ClipboardWrite(args);
+                default:
+                    throw new AgentOperationException("unknown_operation", "未知输入操作: " + operation);
+            }
+        }
+
+        internal static object RunUiaWithTimeout(Func<object> action)
         {
             // UIA 提供程序可能在 Invoke() 里打开模态窗口并无限等待。
             // 把调用隔离到独立线程，管道线程只做有界等待，超时后仍能
             // 处理后续键鼠请求。超时的操作不自动重试。
+            // 超时后进入短暂熔断，避免用户连续调用时反复堆积阻塞线程。
+            var unhealthyUntil = Interlocked.Read(ref _uiaUnhealthyUntil);
+            if (unhealthyUntil > Stopwatch.GetTimestamp())
+            {
+                throw new AgentOperationException(
+                    "uia_timeout",
+                    "UIA 提供程序近期无响应，正在熔断；请稍后重试或重启代理。");
+            }
+
             if (Interlocked.Increment(ref _pendingUiaTasks) > MaxPendingUiaTasks)
             {
                 Interlocked.Decrement(ref _pendingUiaTasks);
@@ -550,7 +1274,14 @@ namespace DesktopTwinSessionAgent
             }
 
             task.ContinueWith(
-                finished => Interlocked.Decrement(ref _pendingUiaTasks),
+                finished =>
+                {
+                    var remaining = Interlocked.Decrement(ref _pendingUiaTasks);
+                    if (remaining <= 0)
+                    {
+                        Interlocked.Exchange(ref _uiaUnhealthyUntil, 0);
+                    }
+                },
                 CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously,
                 TaskScheduler.Default);
@@ -567,6 +1298,10 @@ namespace DesktopTwinSessionAgent
 
             if (!completed)
             {
+                Interlocked.Exchange(
+                    ref _uiaUnhealthyUntil,
+                    Stopwatch.GetTimestamp()
+                    + (long)(UiaCooldownMilliseconds * (double)Stopwatch.Frequency / 1000.0));
                 throw new AgentOperationException(
                     "uia_timeout",
                     "UIA 操作在 10 秒内未返回；已停止等待，请勿自动重试可能已生效的操作。");
@@ -647,6 +1382,7 @@ namespace DesktopTwinSessionAgent
     /// </summary>
     internal static class DesktopOperations
     {
+        public const int ApiVersion = 2;
         private const int MaxClipboardTextCharacters = 1000000;
         private static readonly int InputSize = Marshal.SizeOf(typeof(DesktopNative.Input));
         private static readonly Dictionary<string, int> NamedKeys = BuildNamedKeys();
@@ -677,6 +1413,7 @@ namespace DesktopTwinSessionAgent
 
             return new Dictionary<string, object>
             {
+                { "apiVersion", ApiVersion },
                 { "sessionId", process.SessionId },
                 { "sessionName", Native.CurrentSessionName() },
                 {
@@ -732,6 +1469,17 @@ namespace DesktopTwinSessionAgent
                 throw new AgentOperationException("invalid_region", "截图区域过大。");
             }
 
+            var format = NormalizeScreenshotFormat(GetString(args, "format", false));
+            var quality = HasValue(args, "quality") ? GetInt(args, "quality", 1, 100) : 80;
+            var maxWidth = HasValue(args, "maxWidth") ? GetInt(args, "maxWidth", 1, 16384) : 0;
+            var maxHeight = HasValue(args, "maxHeight") ? GetInt(args, "maxHeight", 1, 16384) : 0;
+            var maxBytes = HasValue(args, "maxBytes")
+                ? GetInt(args, "maxBytes", 1024, 20 * 1024 * 1024)
+                : 0;
+            var includeCursor = GetBool(args, "includeCursor", false);
+            var zoom = HasValue(args, "zoom") ? GetInt(args, "zoom", 1, 8) : 1;
+            var grid = GetBool(args, "grid", false);
+
             try
             {
                 using (var bitmap = new Bitmap(region.Width, region.Height, PixelFormat.Format32bppArgb))
@@ -745,18 +1493,127 @@ namespace DesktopTwinSessionAgent
                             CopyPixelOperation.SourceCopy);
                     }
 
-                    using (var memory = new MemoryStream())
+                    DesktopNative.Point cursor;
+                    var hasCursor = DesktopNative.GetCursorPos(out cursor);
+                    var cursorInRegion = hasCursor
+                        && cursor.X >= region.Left && cursor.X < region.Right
+                        && cursor.Y >= region.Top && cursor.Y < region.Bottom;
+
+                    Bitmap scaled = null;
+                    Bitmap zoomed = null;
+                    try
                     {
-                        bitmap.Save(memory, ImageFormat.Png);
-                        return new Dictionary<string, object>
+                        scaled = ScaleForOutput(bitmap, maxWidth, maxHeight);
+                        var output = scaled ?? bitmap;
+                        if (zoom > 1)
                         {
-                            { "width", region.Width },
-                            { "height", region.Height },
+                            // 只在真正放大前检查放大后的像素数；缩小后的图不应被
+                            // 原始区域尺寸误判为超限。
+                            if ((long)output.Width * zoom * output.Height * zoom > 16000000L)
+                            {
+                                throw new AgentOperationException(
+                                    "invalid_region",
+                                    "缩放后的截图过大，请缩小区域或降低 zoom。");
+                            }
+
+                            zoomed = ZoomForOutput(output, zoom);
+                            output = zoomed;
+                        }
+
+                        var gridStep = 0;
+                        if (grid)
+                        {
+                            var scaleX = (double)region.Width / output.Width;
+                            gridStep = Math.Max(2, (int)Math.Round(10 / scaleX));
+                            DrawGrid(output, gridStep);
+                        }
+
+                        if (includeCursor && cursorInRegion)
+                        {
+                            DrawCursorMarker(output, region, cursor);
+                        }
+
+                        var encoded = EncodeWithinBudget(
+                            output,
+                            format,
+                            quality,
+                            maxBytes);
+                        var jpeg = string.Equals(encoded.Format, "jpeg", StringComparison.Ordinal);
+                        var payload = new Dictionary<string, object>
+                        {
+                            { "width", encoded.Width },
+                            { "height", encoded.Height },
                             { "left", region.Left },
                             { "top", region.Top },
-                            { "mimeType", "image/png" },
-                            { "data", Convert.ToBase64String(memory.ToArray()) }
+                            { "format", encoded.Format },
+                            { "mimeType", jpeg ? "image/jpeg" : "image/png" },
+                            { "bytes", (long)encoded.Bytes.Length },
+                            { "zoom", zoom },
+                            { "grid", grid },
+                            { "data", Convert.ToBase64String(encoded.Bytes) }
                         };
+                        if (gridStep > 0)
+                        {
+                            payload["gridStep"] = gridStep;
+                            payload["gridStepScreen"] = 10;
+                        }
+                        if (jpeg)
+                        {
+                            payload["quality"] = encoded.Quality;
+                        }
+
+                        if (maxBytes > 0)
+                        {
+                            payload["maxBytes"] = maxBytes;
+                            payload["budgetMet"] = encoded.BudgetMet;
+                        }
+
+                        if (encoded.Width != output.Width || encoded.Height != output.Height)
+                        {
+                            payload["budgetScaled"] = true;
+                        }
+
+                        if (encoded.Width != region.Width || encoded.Height != region.Height)
+                        {
+                            // 图像被缩放时同时给出原始屏幕尺寸，调用方据此换算坐标。
+                            payload["downscaled"] = true;
+                            payload["screenWidth"] = region.Width;
+                            payload["screenHeight"] = region.Height;
+                            payload["scaleX"] = Math.Round(
+                                (double)region.Width / encoded.Width,
+                                4);
+                            payload["scaleY"] = Math.Round(
+                                (double)region.Height / encoded.Height,
+                                4);
+                            if (zoom > 1)
+                            {
+                                payload["zoomed"] = true;
+                            }
+                        }
+
+                        if (hasCursor)
+                        {
+                            payload["cursor"] = new Dictionary<string, object>
+                            {
+                                { "x", cursor.X },
+                                { "y", cursor.Y },
+                                { "visible", cursorInRegion }
+                            };
+                        }
+
+                        return payload;
+                    }
+                    finally
+                    {
+                        if (zoomed != null)
+                        {
+                            zoomed.Dispose();
+                        }
+
+                        if (scaled != null)
+                        {
+                            scaled.Dispose();
+                        }
                     }
                 }
             }
@@ -770,25 +1627,524 @@ namespace DesktopTwinSessionAgent
             }
         }
 
+        private static string NormalizeScreenshotFormat(string value)
+        {
+            if (String.IsNullOrWhiteSpace(value)
+                || String.Equals(value, "png", StringComparison.OrdinalIgnoreCase))
+            {
+                return "png";
+            }
+
+            if (String.Equals(value, "jpeg", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(value, "jpg", StringComparison.OrdinalIgnoreCase))
+            {
+                return "jpeg";
+            }
+
+            throw new AgentOperationException("invalid_arguments", "参数 format 必须是 png 或 jpeg。");
+        }
+
+        private static Bitmap ScaleForOutput(Bitmap source, int maxWidth, int maxHeight)
+        {
+            if (maxWidth <= 0 && maxHeight <= 0)
+            {
+                return null;
+            }
+
+            var scale = 1.0;
+            if (maxWidth > 0)
+            {
+                scale = Math.Min(scale, (double)maxWidth / source.Width);
+            }
+
+            if (maxHeight > 0)
+            {
+                scale = Math.Min(scale, (double)maxHeight / source.Height);
+            }
+
+            if (scale >= 1.0)
+            {
+                return null;
+            }
+
+            var width = Math.Max(1, (int)Math.Round(source.Width * scale));
+            var height = Math.Max(1, (int)Math.Round(source.Height * scale));
+            var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            try
+            {
+                using (var graphics = Graphics.FromImage(target))
+                {
+                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                    graphics.DrawImage(source, new Rectangle(0, 0, width, height));
+                }
+
+                return target;
+            }
+            catch
+            {
+                target.Dispose();
+                throw;
+            }
+        }
+
+        private static Bitmap ZoomForOutput(Bitmap source, int zoom)
+        {
+            var width = source.Width * zoom;
+            var height = source.Height * zoom;
+            var target = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+            try
+            {
+                using (var graphics = Graphics.FromImage(target))
+                {
+                    // 最近邻放大，保留像素边界，便于数格子和定位小控件。
+                    graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.NearestNeighbor;
+                    graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.Half;
+                    graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.None;
+                    graphics.DrawImage(source, new Rectangle(0, 0, width, height));
+                }
+
+                return target;
+            }
+            catch
+            {
+                target.Dispose();
+                throw;
+            }
+        }
+
+        private static void DrawGrid(Bitmap bitmap, int step)
+        {
+            if (step < 2)
+            {
+                return;
+            }
+
+            using (var graphics = Graphics.FromImage(bitmap))
+            using (var pen = new Pen(Color.FromArgb(96, 255, 64, 64), 1))
+            {
+                for (var x = step; x < bitmap.Width; x += step)
+                {
+                    graphics.DrawLine(pen, x, 0, x, bitmap.Height - 1);
+                }
+
+                for (var y = step; y < bitmap.Height; y += step)
+                {
+                    graphics.DrawLine(pen, 0, y, bitmap.Width - 1, y);
+                }
+            }
+        }
+
+        private static void DrawCursorMarker(
+            Bitmap bitmap,
+            Rectangle region,
+            DesktopNative.Point cursor)
+        {
+            var x = (float)(cursor.X - region.Left) * bitmap.Width / region.Width;
+            var y = (float)(cursor.Y - region.Top) * bitmap.Height / region.Height;
+            using (var graphics = Graphics.FromImage(bitmap))
+            using (var halo = new Pen(Color.White, 4f))
+            using (var marker = new Pen(Color.Red, 2f))
+            {
+                graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                graphics.DrawLine(halo, x - 10f, y, x + 10f, y);
+                graphics.DrawLine(halo, x, y - 10f, x, y + 10f);
+                graphics.DrawEllipse(halo, x - 6f, y - 6f, 12f, 12f);
+                graphics.DrawLine(marker, x - 10f, y, x + 10f, y);
+                graphics.DrawLine(marker, x, y - 10f, x, y + 10f);
+                graphics.DrawEllipse(marker, x - 6f, y - 6f, 12f, 12f);
+            }
+        }
+
+        private sealed class ScreenshotEncoding
+        {
+            public byte[] Bytes;
+            public int Width;
+            public int Height;
+            public string Format;
+            public int Quality;
+            public bool BudgetMet;
+        }
+
+        private static ScreenshotEncoding EncodeWithinBudget(
+            Bitmap source,
+            string format,
+            int quality,
+            int maxBytes)
+        {
+            Bitmap scaled = null;
+            try
+            {
+                var current = source;
+                var appliedQuality = quality;
+                for (var attempt = 0; attempt < 4; attempt++)
+                {
+                    var bytes = EncodeScreenshot(current, format, appliedQuality);
+                    if (maxBytes <= 0 || bytes.Length <= maxBytes)
+                    {
+                        return new ScreenshotEncoding
+                        {
+                            Bytes = bytes,
+                            Width = current.Width,
+                            Height = current.Height,
+                            Format = format,
+                            Quality = appliedQuality,
+                            BudgetMet = true
+                        };
+                    }
+
+                    if (string.Equals(format, "jpeg", StringComparison.Ordinal))
+                    {
+                        var candidates = new[]
+                        {
+                            Math.Min(appliedQuality, 75),
+                            60,
+                            45,
+                            30
+                        };
+                        for (var i = 0; i < candidates.Length; i++)
+                        {
+                            if (candidates[i] >= appliedQuality)
+                            {
+                                continue;
+                            }
+
+                            var candidate = EncodeScreenshot(current, format, candidates[i]);
+                            if (candidate.Length <= maxBytes)
+                            {
+                                return new ScreenshotEncoding
+                                {
+                                    Bytes = candidate,
+                                    Width = current.Width,
+                                    Height = current.Height,
+                                    Format = format,
+                                    Quality = candidates[i],
+                                    BudgetMet = true
+                                };
+                            }
+
+                            appliedQuality = candidates[i];
+                        }
+                    }
+
+                    if (current.Width <= 200 || current.Height <= 150)
+                    {
+                        break;
+                    }
+
+                    var width = Math.Max(1, (int)(current.Width * 0.8));
+                    var height = Math.Max(1, (int)(current.Height * 0.8));
+                    var next = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        using (var graphics = Graphics.FromImage(next))
+                        {
+                            graphics.InterpolationMode =
+                                System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                            graphics.PixelOffsetMode =
+                                System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                            graphics.DrawImage(
+                                current,
+                                new Rectangle(0, 0, width, height));
+                        }
+                    }
+                    catch
+                    {
+                        next.Dispose();
+                        throw;
+                    }
+
+                    if (scaled != null)
+                    {
+                        scaled.Dispose();
+                    }
+
+                    scaled = next;
+                    current = next;
+                }
+
+                var finalBytes = EncodeScreenshot(current, format, appliedQuality);
+                return new ScreenshotEncoding
+                {
+                    Bytes = finalBytes,
+                    Width = current.Width,
+                    Height = current.Height,
+                    Format = format,
+                    Quality = appliedQuality,
+                    BudgetMet = maxBytes <= 0 || finalBytes.Length <= maxBytes
+                };
+            }
+            finally
+            {
+                if (scaled != null)
+                {
+                    scaled.Dispose();
+                }
+            }
+        }
+
+        private static byte[] EncodeScreenshot(
+            Bitmap bitmap,
+            string format,
+            int quality)
+        {
+            using (var memory = new MemoryStream())
+            {
+                SaveScreenshot(bitmap, memory, format, quality);
+                return memory.ToArray();
+            }
+        }
+
+        private static void SaveScreenshot(Bitmap bitmap, Stream stream, string format, int quality)
+        {
+            if (!String.Equals(format, "jpeg", StringComparison.Ordinal))
+            {
+                bitmap.Save(stream, ImageFormat.Png);
+                return;
+            }
+
+            ImageCodecInfo codec = null;
+            var encoders = ImageCodecInfo.GetImageEncoders();
+            for (var i = 0; i < encoders.Length; i++)
+            {
+                if (encoders[i].FormatID == ImageFormat.Jpeg.Guid)
+                {
+                    codec = encoders[i];
+                    break;
+                }
+            }
+
+            if (codec == null)
+            {
+                bitmap.Save(stream, ImageFormat.Jpeg);
+                return;
+            }
+
+            using (var parameters = new EncoderParameters(1))
+            {
+                parameters.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                bitmap.Save(stream, codec, parameters);
+            }
+        }
+
+        /// <summary>
+        /// 帧坐标对应的窗口几何在投递前复核。窗口移动/缩放后旧截图坐标失效，
+        /// 返回 frame_stale，客户端应重新 observe 或截图。
+        /// </summary>
+        private static void ValidateExpectedWindow(Dictionary<string, object> args)
+        {
+            if (!HasValue(args, "expectedWindowId"))
+            {
+                return;
+            }
+
+            var expectedId = GetLong(args, "expectedWindowId", 1, Int64.MaxValue);
+            var expectedLeft = GetInt(args, "expectedWindowLeft", null, null);
+            var expectedTop = GetInt(args, "expectedWindowTop", null, null);
+            var expectedWidth = GetInt(args, "expectedWindowWidth", null, null);
+            var expectedHeight = GetInt(args, "expectedWindowHeight", null, null);
+
+            var window = new IntPtr(expectedId);
+            if (!DesktopNative.IsWindow(window))
+            {
+                throw new AgentOperationException(
+                    "frame_stale",
+                    "目标窗口已关闭或句柄已失效，请重新 observe 或截图后再操作。");
+            }
+
+            DesktopNative.Rect client;
+            if (!DesktopNative.GetClientRect(window, out client))
+            {
+                throw new AgentOperationException(
+                    "frame_unverifiable",
+                    "无法读取目标窗口客户区，旧截图坐标无法校验；请重新 observe 或截图。");
+            }
+
+            var origin = new DesktopNative.Point { X = 0, Y = 0 };
+            if (!DesktopNative.ClientToScreen(window, ref origin))
+            {
+                throw new AgentOperationException(
+                    "frame_unverifiable",
+                    "无法读取目标窗口位置，旧截图坐标无法校验；请重新 observe 或截图。");
+            }
+
+            var width = client.Right - client.Left;
+            var height = client.Bottom - client.Top;
+            if (origin.X != expectedLeft
+                || origin.Y != expectedTop
+                || width != expectedWidth
+                || height != expectedHeight)
+            {
+                throw new AgentOperationException(
+                    "frame_stale",
+                    "目标窗口几何已变化，请重新 observe 或截图后再操作。");
+            }
+
+            if (HasValue(args, "expectedScreenLeft"))
+            {
+                var expectedScreenLeft = GetInt(args, "expectedScreenLeft", null, null);
+                var expectedScreenTop = GetInt(args, "expectedScreenTop", null, null);
+                var expectedScreenWidth = GetInt(args, "expectedScreenWidth", null, null);
+                var expectedScreenHeight = GetInt(args, "expectedScreenHeight", null, null);
+                var screen = GetVirtualScreen();
+                if (screen.Left != expectedScreenLeft
+                    || screen.Top != expectedScreenTop
+                    || screen.Width != expectedScreenWidth
+                    || screen.Height != expectedScreenHeight)
+                {
+                    throw new AgentOperationException(
+                        "frame_stale",
+                        "分身桌面分辨率或虚拟屏幕位置已变化，请重新 observe 或截图后再操作。");
+                }
+            }
+        }
+
         public static object MouseMove(Dictionary<string, object> args)
         {
+            ValidateExpectedWindow(args);
             var x = GetInt(args, "x", -100000, 100000);
             var y = GetInt(args, "y", -100000, 100000);
-            MoveMouse(x, y);
-            return new Dictionary<string, object> { { "x", x }, { "y", y } };
+            var durationMs = HasValue(args, "durationMs")
+                ? GetInt(args, "durationMs", 0, 2000)
+                : 0;
+            long windowId;
+            var point = ResolveWindowPoint(args, x, y, out windowId);
+            var desktop = GetVirtualScreen();
+            if (!desktop.Contains(point.X, point.Y))
+            {
+                throw new AgentOperationException(
+                    "invalid_coordinates",
+                    "鼠标终点不在分身桌面虚拟屏幕范围内。");
+            }
+
+            var steps = 0;
+            long elapsedMs = 0;
+            if (durationMs > 0)
+            {
+                steps = MoveMouseSmooth(point.X, point.Y, durationMs, out elapsedMs);
+            }
+            else
+            {
+                MoveMouse(point.X, point.Y);
+            }
+
+            var result = new Dictionary<string, object> { { "x", x }, { "y", y } };
+            if (durationMs > 0)
+            {
+                result["durationMs"] = durationMs;
+                result["steps"] = steps;
+                result["elapsedMs"] = elapsedMs;
+            }
+
+            AddPointDetails(result, windowId, point);
+            return result;
+        }
+
+        private static int MoveMouseSmooth(
+            int targetX,
+            int targetY,
+            int durationMs,
+            out long elapsedMs)
+        {
+            DesktopNative.Point start;
+            if (!DesktopNative.GetCursorPos(out start))
+            {
+                MoveMouse(targetX, targetY);
+                elapsedMs = 0;
+                return 1;
+            }
+
+            var steps = Math.Max(2, Math.Min(120, durationMs / 15));
+            var stopwatch = Stopwatch.StartNew();
+            for (var index = 1; index <= steps; index++)
+            {
+                InputExecutionContext.ThrowIfStopped();
+                var ratio = (double)index / steps;
+                var x = (int)Math.Round(start.X + (targetX - start.X) * ratio);
+                var y = (int)Math.Round(start.Y + (targetY - start.Y) * ratio);
+                MoveMouse(x, y);
+                var dueMs = (long)Math.Round((double)durationMs * index / steps);
+                var remaining = dueMs - stopwatch.ElapsedMilliseconds;
+                while (remaining > 0)
+                {
+                    var slice = (int)Math.Min(remaining, 100L);
+                    WaitCancellable(slice);
+                    remaining -= slice;
+                }
+            }
+
+            // 最后一步精确落在目标上，避免取整误差。
+            MoveMouse(targetX, targetY);
+            elapsedMs = stopwatch.ElapsedMilliseconds;
+            return steps;
         }
 
         public static object MouseClick(
             Dictionary<string, object> args,
             Func<bool> validateBeforeMouseDown = null)
         {
+            ValidateExpectedWindow(args);
             var x = GetInt(args, "x", null, null);
             var y = GetInt(args, "y", null, null);
             var button = GetString(args, "button", false) ?? "left";
             var clicks = HasValue(args, "clicks") ? GetInt(args, "clicks", 1, 3) : 1;
+            var holdMs = HasValue(args, "holdMs") ? GetInt(args, "holdMs", 0, 5000) : 20;
             var flags = GetButtonFlags(button);
-            MoveMouse(x, y);
-            Thread.Sleep(15);
+            var delivery = GetString(args, "delivery", false) ?? "foreground";
+            if (String.Equals(delivery, "background", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!HasValue(args, "windowId"))
+                {
+                    throw new AgentOperationException(
+                        "invalid_arguments",
+                        "delivery=background 的鼠标点击需要 windowId。");
+                }
+
+                var target = GetWindow(args);
+                DesktopNative.Rect client;
+                if (!DesktopNative.GetClientRect(target, out client))
+                {
+                    throw new AgentOperationException("invalid_window", "无法读取窗口客户区。");
+                }
+
+                var clientWidth = client.Right - client.Left;
+                var clientHeight = client.Bottom - client.Top;
+                if (x < 0 || y < 0 || x >= clientWidth || y >= clientHeight)
+                {
+                    throw new AgentOperationException(
+                        "invalid_coordinates",
+                        "窗口坐标超出客户区 (" + clientWidth + " x " + clientHeight + ")。");
+                }
+
+                PostBackgroundClick(target, x, y, button, clicks, holdMs);
+                var origin = new DesktopNative.Point { X = 0, Y = 0 };
+                DesktopNative.ClientToScreen(target, ref origin);
+                var backgroundResult = new Dictionary<string, object>
+                {
+                    { "x", x },
+                    { "y", y },
+                    { "screenX", origin.X + x },
+                    { "screenY", origin.Y + y },
+                    { "button", button.ToLowerInvariant() },
+                    { "clicks", clicks },
+                    { "holdMs", holdMs },
+                    { "windowId", target.ToInt64() },
+                    { "delivery", "background" }
+                };
+                if (DesktopNative.IsIconic(target))
+                {
+                    backgroundResult["warning"] =
+                        "目标窗口已最小化，后台点击/输入可能不生效；"
+                        + "可先 desktop_window_focus 或改用 foreground。";
+                }
+
+                return backgroundResult;
+            }
+            long windowId;
+            var point = ResolveWindowPoint(args, x, y, out windowId);
+            MoveMouse(point.X, point.Y);
+            WaitCancellable(15);
             if (validateBeforeMouseDown != null)
             {
                 if (!validateBeforeMouseDown())
@@ -800,61 +2156,134 @@ namespace DesktopTwinSessionAgent
 
                 // 校验通过后把指针重新钉到同一坐标，再立即按下，避免校验
                 // 与按下之间光标被移走。
-                MoveMouse(x, y);
+                MoveMouse(point.X, point.Y);
+            }
+
+            // 窗口相对点击必须确认该像素仍属于目标窗口；非激活的置顶窗口
+            // 可能盖住它，点击会落到覆盖层。
+            if (windowId > 0 && !PointBelongsToWindow(windowId, point.X, point.Y))
+            {
+                throw new AgentOperationException(
+                    "click_obscured",
+                    "目标坐标被其他窗口遮挡，点击未发送；请先聚焦目标窗口或改用后台点击。");
             }
 
             for (var i = 0; i < clicks; i++)
             {
-                SendMousePress(flags.Down, flags.Up);
+                InputExecutionContext.ThrowIfStopped();
+                SendMousePress(flags.Down, flags.Up, holdMs);
                 if (i + 1 < clicks)
                 {
-                    Thread.Sleep(70);
+                    WaitCancellable(70);
                 }
             }
 
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 { "x", x },
                 { "y", y },
                 { "button", button.ToLowerInvariant() },
-                { "clicks", clicks }
+                { "clicks", clicks },
+                { "holdMs", holdMs }
             };
+            AddPointDetails(result, windowId, point);
+            return result;
+        }
+
+        private static bool PointBelongsToWindow(long windowId, int screenX, int screenY)
+        {
+            if (windowId <= 0)
+            {
+                return true;
+            }
+
+            var target = new IntPtr(windowId);
+            var hit = DesktopNative.WindowFromPoint(
+                new DesktopNative.Point { X = screenX, Y = screenY });
+            if (hit == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            var targetRoot = DesktopNative.GetAncestor(target, DesktopNative.GaRoot);
+            var hitRoot = DesktopNative.GetAncestor(hit, DesktopNative.GaRoot);
+            if (targetRoot == IntPtr.Zero)
+            {
+                targetRoot = target;
+            }
+
+            if (hitRoot == IntPtr.Zero)
+            {
+                hitRoot = hit;
+            }
+
+            return hitRoot == targetRoot || hit == target || hitRoot == target;
+        }
+
+        private static bool BackgroundClickWouldBeDropped(IntPtr window)
+        {
+            return SessionAgentWindowTraits.IsBackgroundClickUnsupported(
+                GetWindowClass(window));
         }
 
         public static object MouseDrag(Dictionary<string, object> args)
         {
+            ValidateExpectedWindow(args);
             var fromX = GetInt(args, "fromX", null, null);
             var fromY = GetInt(args, "fromY", null, null);
             var toX = GetInt(args, "toX", null, null);
             var toY = GetInt(args, "toY", null, null);
             var button = GetString(args, "button", false) ?? "left";
             var duration = HasValue(args, "durationMs") ? GetInt(args, "durationMs", 0, 10000) : 400;
+            var steps = HasValue(args, "steps")
+                ? GetInt(args, "steps", 1, 100)
+                : Math.Max(1, Math.Min(50, Math.Max(1, duration / 20)));
+            var holdMs = HasValue(args, "holdMs") ? GetInt(args, "holdMs", 0, 5000) : 0;
             var flags = GetButtonFlags(button);
+            long windowId;
+            var fromPoint = ResolveWindowPoint(args, fromX, fromY, out windowId);
+            var toPoint = ResolveWindowPoint(args, toX, toY, out windowId);
 
             // 先验证两个端点再按下鼠标：终点越界时不能留下已经发生的点击/拖动。
             // 逐步 MoveMouse 仍会再检查，以应对拖动期间虚拟屏幕变化。
             var desktop = GetVirtualScreen();
-            EnsurePointInsideVirtualScreen(desktop, fromX, fromY);
-            EnsurePointInsideVirtualScreen(desktop, toX, toY);
+            EnsurePointInsideVirtualScreen(desktop, fromPoint.X, fromPoint.Y);
+            EnsurePointInsideVirtualScreen(desktop, toPoint.X, toPoint.Y);
 
-            MoveMouse(fromX, fromY);
-            Thread.Sleep(15);
+            if (windowId > 0
+                && (!PointBelongsToWindow(windowId, fromPoint.X, fromPoint.Y)
+                    || !PointBelongsToWindow(windowId, toPoint.X, toPoint.Y)))
+            {
+                throw new AgentOperationException(
+                    "drag_obscured",
+                    "拖拽起点或终点被其他窗口遮挡，拖拽未发送；请先聚焦目标窗口。");
+            }
+
+            MoveMouse(fromPoint.X, fromPoint.Y);
+            WaitCancellable(15);
             SendMouse(flags.Down);
             try
             {
-                var steps = Math.Max(1, Math.Min(50, Math.Max(1, duration / 20)));
+                if (holdMs > 0)
+                {
+                    WaitCancellable(holdMs);
+                }
+
                 var started = Stopwatch.StartNew();
                 for (var i = 1; i <= steps; i++)
                 {
+                    InputExecutionContext.ThrowIfStopped();
                     var targetMilliseconds = (long)duration * i / steps;
                     var remaining = targetMilliseconds - started.ElapsedMilliseconds;
-                    if (remaining > 0)
+                    while (remaining > 0)
                     {
-                        Thread.Sleep((int)remaining);
+                        var slice = (int)Math.Min(remaining, 100L);
+                        WaitCancellable(slice);
+                        remaining -= slice;
                     }
 
-                    var x = fromX + ((toX - fromX) * i / steps);
-                    var y = fromY + ((toY - fromY) * i / steps);
+                    var x = fromPoint.X + ((toPoint.X - fromPoint.X) * i / steps);
+                    var y = fromPoint.Y + ((toPoint.Y - fromPoint.Y) * i / steps);
                     MoveMouse(x, y);
                 }
             }
@@ -863,34 +2292,86 @@ namespace DesktopTwinSessionAgent
                 SendMouse(flags.Up);
             }
 
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 { "fromX", fromX },
                 { "fromY", fromY },
                 { "toX", toX },
                 { "toY", toY },
                 { "button", button.ToLowerInvariant() },
-                { "durationMs", duration }
+                { "durationMs", duration },
+                { "steps", steps },
+                { "holdMs", holdMs },
+                { "fromScreenX", fromPoint.X },
+                { "fromScreenY", fromPoint.Y },
+                { "toScreenX", toPoint.X },
+                { "toScreenY", toPoint.Y }
             };
+            if (windowId != 0)
+            {
+                result["windowId"] = windowId;
+            }
+
+            return result;
         }
 
         public static object MouseScroll(Dictionary<string, object> args)
         {
+            ValidateExpectedWindow(args);
             var x = GetInt(args, "x", null, null);
             var y = GetInt(args, "y", null, null);
             var delta = GetInt(args, "delta", -10000, 10000);
             var horizontal = GetBool(args, "horizontal", false);
-            MoveMouse(x, y);
-            Thread.Sleep(15);
+            long windowId;
+            var point = ResolveWindowPoint(args, x, y, out windowId);
+            MoveMouse(point.X, point.Y);
+            WaitCancellable(15);
+            if (windowId > 0 && !PointBelongsToWindow(windowId, point.X, point.Y))
+            {
+                throw new AgentOperationException(
+                    "scroll_obscured",
+                    "滚动坐标被其他窗口遮挡，滚轮未发送；请先聚焦目标窗口。");
+            }
+
             SendMouseInput(0, 0, delta, horizontal
                 ? DesktopNative.MouseEventHWheel
                 : DesktopNative.MouseEventWheel);
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 { "x", x },
                 { "y", y },
                 { "delta", delta },
                 { "horizontal", horizontal }
+            };
+            AddPointDetails(result, windowId, point);
+            return result;
+        }
+
+        public static object MouseButton(Dictionary<string, object> args)
+        {
+            ValidateExpectedWindow(args);
+            var button = GetString(args, "button", false) ?? "left";
+            var action = (GetString(args, "action", true) ?? string.Empty).ToLowerInvariant();
+            var flags = GetButtonFlags(button);
+            if (String.Equals(action, "down", StringComparison.Ordinal))
+            {
+                SendMouse(flags.Down);
+            }
+            else if (String.Equals(action, "up", StringComparison.Ordinal))
+            {
+                SendMouse(flags.Up);
+            }
+            else
+            {
+                throw new AgentOperationException(
+                    "invalid_arguments",
+                    "action 必须是 down 或 up。");
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "button", button.ToLowerInvariant() },
+                { "action", action }
             };
         }
 
@@ -903,8 +2384,86 @@ namespace DesktopTwinSessionAgent
                 throw new AgentOperationException("invalid_arguments", "文本超过 100000 字符上限。");
             }
 
+            var mode = GetString(args, "mode", false) ?? "auto";
+            var elementId = HasValue(args, "elementId")
+                ? GetInt(args, "elementId", 1, Int32.MaxValue)
+                : -1;
+            var delivery = GetString(args, "delivery", false) ?? "foreground";
+
+            if (String.Equals(delivery, "background", StringComparison.OrdinalIgnoreCase))
+            {
+                if (elementId <= 0)
+                {
+                    throw new AgentOperationException(
+                        "invalid_arguments",
+                        "delivery=background 的文本输入需要 elementId。");
+                }
+
+                var backgroundArguments = new Dictionary<string, object>
+                {
+                    { "elementId", elementId },
+                    { "text", text }
+                };
+                return SessionAgentControlServer.RunUiaWithTimeout(
+                    delegate { return UiaOperations.WriteTextBackground(backgroundArguments); });
+            }
+
+            if (String.Equals(mode, "uia", StringComparison.OrdinalIgnoreCase))
+            {
+                if (elementId <= 0)
+                {
+                    throw new AgentOperationException("invalid_arguments", "mode=uia 需要 elementId。");
+                }
+
+                return WriteTextWithUia(elementId, text);
+            }
+
+            if (String.Equals(mode, "auto", StringComparison.OrdinalIgnoreCase)
+                && elementId > 0)
+            {
+                try
+                {
+                    return WriteTextWithUia(elementId, text);
+                }
+                catch (AgentOperationException exception)
+                {
+                    // 元素不支持 ValuePattern 时才回退到键盘；只读、失效等错误
+                    // 必须原样返回，不能把文本敲到别处。
+                    if (!String.Equals(exception.Code, "pattern_not_supported", StringComparison.Ordinal))
+                    {
+                        throw;
+                    }
+                }
+            }
+
+            if (!String.Equals(mode, "auto", StringComparison.OrdinalIgnoreCase)
+                && !String.Equals(mode, "unicode", StringComparison.OrdinalIgnoreCase)
+                && !String.Equals(mode, "clipboard", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new AgentOperationException(
+                    "invalid_arguments",
+                    "mode 必须是 auto、uia、clipboard 或 unicode。");
+            }
+
+            PrepareKeyboardTarget(args);
+
+            if (String.Equals(mode, "clipboard", StringComparison.OrdinalIgnoreCase))
+            {
+                PasteTextViaClipboard(text);
+                return new Dictionary<string, object>
+                {
+                    { "length", characterCount },
+                    { "mode", "clipboard" }
+                };
+            }
+
             for (var i = 0; i < text.Length; i++)
             {
+                if ((i & 31) == 0)
+                {
+                    InputExecutionContext.ThrowIfStopped();
+                }
+
                 var character = text[i];
                 if (Char.IsHighSurrogate(character)
                     && i + 1 < text.Length
@@ -943,8 +2502,105 @@ namespace DesktopTwinSessionAgent
 
             return new Dictionary<string, object>
             {
-                { "length", characterCount }
+                { "length", characterCount },
+                { "mode", "unicode" }
             };
+        }
+
+        private static object WriteTextWithUia(int elementId, string text)
+        {
+            var arguments = new Dictionary<string, object>
+            {
+                { "elementId", elementId },
+                { "text", text }
+            };
+            return SessionAgentControlServer.RunUiaWithTimeout(
+                delegate { return UiaOperations.SetValue(arguments); });
+        }
+
+        private static void PasteTextViaClipboard(string text)
+        {
+            string previous = null;
+            var hadPrevious = false;
+            try
+            {
+                RetryClipboard(delegate
+                {
+                    if (Clipboard.ContainsText())
+                    {
+                        previous = Clipboard.GetText();
+                        hadPrevious = true;
+                    }
+
+                    return null;
+                });
+            }
+            catch (AgentOperationException)
+            {
+                // 读不到原文本时仍然继续写入并粘贴。
+            }
+
+            RetryClipboard(delegate
+            {
+                Clipboard.SetText(text);
+                return null;
+            });
+
+            Exception pasteError = null;
+            Exception releaseError = null;
+            var ctrlDown = false;
+            try
+            {
+                SendVirtualKey(0x11, false, true);
+                ctrlDown = true;
+                Thread.Sleep(20);
+                SendKeyPress(0x56, false);
+            }
+            catch (Exception exception)
+            {
+                pasteError = exception;
+            }
+
+            if (ctrlDown)
+            {
+                try
+                {
+                    SendVirtualKey(0x11, false, false);
+                }
+                catch (Exception exception)
+                {
+                    releaseError = exception;
+                }
+            }
+
+            // 给目标程序读取剪贴板的时间；即使粘贴失败也尽量恢复原文本。
+            Thread.Sleep(120);
+            if (hadPrevious)
+            {
+                try
+                {
+                    RetryClipboard(delegate
+                    {
+                        Clipboard.SetText(previous);
+                        return null;
+                    });
+                }
+                catch (AgentOperationException)
+                {
+                    // 恢复失败不影响已经粘贴的文本。
+                }
+            }
+
+            if (pasteError != null)
+            {
+                throw pasteError;
+            }
+
+            if (releaseError != null)
+            {
+                // 粘贴成功但 Ctrl 未能释放：必须把错误报给调用方。
+                throw releaseError;
+            }
         }
 
         public static object KeyboardKey(Dictionary<string, object> args)
@@ -952,8 +2608,23 @@ namespace DesktopTwinSessionAgent
             var key = GetString(args, "key", true);
             var action = GetString(args, "action", false) ?? "press";
             var repeat = HasValue(args, "repeat") ? GetInt(args, "repeat", 1, 100) : 1;
+            var holdMs = HasValue(args, "holdMs") ? GetInt(args, "holdMs", 0, 5000) : 0;
+            if (String.Equals(action, "press", StringComparison.OrdinalIgnoreCase))
+            {
+                // 控制线程串行处理所有请求；给组合按键设总时长上限，避免长时间占住
+                // 控制通道导致后续 MCP 请求全部超时。
+                var estimatedTotalMs = (long)repeat * (holdMs + 40L);
+                if (estimatedTotalMs > 20000L)
+                {
+                    throw new AgentOperationException(
+                        "invalid_arguments",
+                        "按键总时长超过 20 秒上限；请减少 repeat/holdMs。");
+                }
+            }
+
             var virtualKey = ResolveKey(key, true);
             var extended = ExtendedKeys.Contains(virtualKey);
+            PrepareKeyboardTarget(args);
 
             if (String.Equals(action, "down", StringComparison.OrdinalIgnoreCase))
             {
@@ -967,10 +2638,11 @@ namespace DesktopTwinSessionAgent
             {
                 for (var i = 0; i < repeat; i++)
                 {
-                    SendKeyPress(virtualKey, extended);
+                    InputExecutionContext.ThrowIfStopped();
+                    SendKeyPress(virtualKey, extended, holdMs);
                     if (i + 1 < repeat)
                     {
-                        Thread.Sleep(40);
+                        WaitCancellable(40);
                     }
                 }
             }
@@ -983,7 +2655,8 @@ namespace DesktopTwinSessionAgent
             {
                 { "key", key },
                 { "action", action.ToLowerInvariant() },
-                { "repeat", repeat }
+                { "repeat", repeat },
+                { "holdMs", holdMs }
             };
         }
 
@@ -1028,6 +2701,9 @@ namespace DesktopTwinSessionAgent
                 throw new AgentOperationException("invalid_arguments", "热键最后一项不能是修饰键。");
             }
 
+            PrepareKeyboardTarget(args);
+
+            var holdMs = HasValue(args, "holdMs") ? GetInt(args, "holdMs", 0, 5000) : 30;
             var pressed = new List<int>();
             var primaryPressed = false;
             Exception operationException = null;
@@ -1035,14 +2711,20 @@ namespace DesktopTwinSessionAgent
             {
                 for (var i = 0; i < modifiers.Count; i++)
                 {
+                    InputExecutionContext.ThrowIfStopped();
                     var vk = modifiers[i];
                     SendVirtualKey(vk, ExtendedKeys.Contains(vk), true);
                     pressed.Add(vk);
                 }
 
+                InputExecutionContext.ThrowIfStopped();
                 SendVirtualKey(primary, ExtendedKeys.Contains(primary), true);
                 primaryPressed = true;
-                Thread.Sleep(30);
+                if (holdMs > 0)
+                {
+                    WaitCancellable(holdMs);
+                }
+
                 SendVirtualKey(primary, ExtendedKeys.Contains(primary), false);
                 primaryPressed = false;
             }
@@ -1093,7 +2775,11 @@ namespace DesktopTwinSessionAgent
                     "热键已发送，但释放修饰键失败: " + cleanupException.Message);
             }
 
-            return new Dictionary<string, object> { { "keys", keys } };
+            return new Dictionary<string, object>
+            {
+                { "keys", keys },
+                { "holdMs", holdMs }
+            };
         }
 
         public static object ListWindows(Dictionary<string, object> args)
@@ -1101,6 +2787,10 @@ namespace DesktopTwinSessionAgent
             var includeHidden = GetBool(args, "includeHidden", false);
             var includeUntitled = GetBool(args, "includeUntitled", false);
             var windows = new List<object>();
+            int agentIntegrityRid;
+            var agentIntegrityKnown =
+                SessionAgentTokenHelper.TryGetCurrentIntegrityRid(out agentIntegrityRid);
+            var controllableByProcess = new Dictionary<int, string>();
             DesktopNative.EnumWindows(delegate(IntPtr window, IntPtr parameter)
             {
                 if (!includeHidden && !DesktopNative.IsWindowVisible(window))
@@ -1125,8 +2815,33 @@ namespace DesktopTwinSessionAgent
                     { "processId", processId },
                     { "title", title },
                     { "className", className },
-                    { "visible", DesktopNative.IsWindowVisible(window) }
+                    { "visible", DesktopNative.IsWindowVisible(window) },
+                    { "appKind", SessionAgentWindowTraits.GetAppKind(className) },
+                    {
+                        "controllable",
+                        GetControllableState(
+                            processId,
+                            agentIntegrityKnown,
+                            agentIntegrityRid,
+                            controllableByProcess)
+                    },
+                    {
+                        "backgroundDelivery",
+                        new Dictionary<string, object>
+                        {
+                            {
+                                "click",
+                                SessionAgentWindowTraits.GetBackgroundSupport(className, true)
+                            },
+                            {
+                                "text",
+                                SessionAgentWindowTraits.GetBackgroundSupport(className, false)
+                            }
+                        }
+                    }
                 };
+                var owner = DesktopNative.GetWindow(window, 4);
+                item["ownerWindowId"] = owner == IntPtr.Zero ? 0L : owner.ToInt64();
 
                 if (hasRect)
                 {
@@ -1137,6 +2852,24 @@ namespace DesktopTwinSessionAgent
                         { "width", Math.Max(0, rect.Right - rect.Left) },
                         { "height", Math.Max(0, rect.Bottom - rect.Top) }
                     };
+                }
+
+                DesktopNative.Rect clientRect;
+                if (DesktopNative.GetClientRect(window, out clientRect))
+                {
+                    var clientOrigin = new DesktopNative.Point { X = 0, Y = 0 };
+                    if (DesktopNative.ClientToScreen(window, ref clientOrigin))
+                    {
+                        // 客户区坐标和输入工具的 windowId 坐标系一致；窗口边框、
+                        // 标题栏和最大化时超出屏幕的边都不算。
+                        item["clientBounds"] = new Dictionary<string, object>
+                        {
+                            { "left", clientOrigin.X },
+                            { "top", clientOrigin.Y },
+                            { "width", Math.Max(0, clientRect.Right - clientRect.Left) },
+                            { "height", Math.Max(0, clientRect.Bottom - clientRect.Top) }
+                        };
+                    }
                 }
 
                 windows.Add(item);
@@ -1150,10 +2883,165 @@ namespace DesktopTwinSessionAgent
             };
         }
 
+        /// <summary>
+        /// 相对代理自身的完整性级别判断窗口能否接收输入；读不到目标 token 时
+        /// 返回 unknown，避免把“无法确认”误报成“不可控”。
+        /// </summary>
+        private static string GetControllableState(
+            int processId,
+            bool agentIntegrityKnown,
+            int agentIntegrityRid,
+            Dictionary<int, string> cache)
+        {
+            string cached;
+            if (cache.TryGetValue(processId, out cached))
+            {
+                return cached;
+            }
+
+            string state;
+            if (!agentIntegrityKnown)
+            {
+                state = "unknown";
+            }
+            else
+            {
+                int targetRid;
+                if (!SessionAgentTokenHelper.TryGetProcessIntegrityRid(processId, out targetRid))
+                {
+                    state = "unknown";
+                }
+                else
+                {
+                    state = targetRid <= agentIntegrityRid ? "yes" : "no";
+                }
+            }
+
+            cache[processId] = state;
+            return state;
+        }
+
         public static object FocusWindow(Dictionary<string, object> args)
         {
             var window = GetWindow(args);
-            DesktopNative.ShowWindow(window, DesktopNative.SwRestore);
+            // 只有最小化才需要还原；SW_RESTORE 会把最大化窗口退回普通尺寸，
+            // 甚至退回到之前的屏幕外位置。
+            if (DesktopNative.IsIconic(window))
+            {
+                DesktopNative.ShowWindow(window, DesktopNative.SwRestore);
+            }
+
+            var visibility = GetBool(args, "ensureVisible", false)
+                ? EnsureWindowVisible(window)
+                : "unchanged";
+
+            if (string.Equals(visibility, "failed", StringComparison.Ordinal))
+            {
+                throw new AgentOperationException(
+                    "window_move_failed",
+                    "无法将目标窗口移回可见区域。");
+            }
+
+            ActivateWindow(window);
+            return new Dictionary<string, object>
+            {
+                { "windowId", window.ToInt64() },
+                { "title", GetWindowTitle(window) },
+                { "visibility", visibility }
+            };
+        }
+
+        /// <summary>
+        /// 把完全或部分在屏幕外的窗口移回可见区域。窗口比桌面还大时改为最大化。
+        /// 只移动位置，不改变大小，也不激活窗口。
+        /// </summary>
+        private static string EnsureWindowVisible(IntPtr window)
+        {
+            var desktop = GetVirtualScreen();
+            DesktopNative.Rect rect;
+            if (!DesktopNative.GetWindowRect(window, out rect))
+            {
+                return "unknown";
+            }
+
+            var width = rect.Right - rect.Left;
+            var height = rect.Bottom - rect.Top;
+            if (width <= 0 || height <= 0)
+            {
+                return "unknown";
+            }
+
+            var current = new Rectangle(rect.Left, rect.Top, width, height);
+            var visible = Rectangle.Intersect(current, desktop);
+            if (visible.Width >= width && visible.Height >= height)
+            {
+                return "visible";
+            }
+
+            if (width > desktop.Width || height > desktop.Height)
+            {
+                // 隐藏窗口的 ShowWindow 可能返回 false 但实际已最大化；只有仍处于
+                // 最小化状态才算失败。
+                if (!DesktopNative.ShowWindow(window, DesktopNative.SwMaximize)
+                    && DesktopNative.IsIconic(window))
+                {
+                    return "failed";
+                }
+
+                return "maximized";
+            }
+
+            var left = Math.Min(
+                Math.Max(rect.Left, desktop.Left),
+                desktop.Right - width);
+            var top = Math.Min(
+                Math.Max(rect.Top, desktop.Top),
+                desktop.Bottom - height);
+            if (left == rect.Left && top == rect.Top)
+            {
+                return "visible";
+            }
+
+            if (!DesktopNative.SetWindowPos(
+                    window,
+                    IntPtr.Zero,
+                    left,
+                    top,
+                    0,
+                    0,
+                    DesktopNative.SwpNoSize
+                    | DesktopNative.SwpNoZOrder
+                    | DesktopNative.SwpNoActivate))
+            {
+                return "failed";
+            }
+
+            // 只有确认窗口已经完整落在虚拟屏幕内才报告 moved。
+            DesktopNative.Rect moved;
+            if (!DesktopNative.GetWindowRect(window, out moved))
+            {
+                return "unknown";
+            }
+
+            var movedRect = new Rectangle(
+                moved.Left,
+                moved.Top,
+                moved.Right - moved.Left,
+                moved.Bottom - moved.Top);
+            if (movedRect.Width <= 0 || movedRect.Height <= 0)
+            {
+                return "failed";
+            }
+
+            var movedVisible = Rectangle.Intersect(movedRect, desktop);
+            return movedVisible.Width >= movedRect.Width
+                   && movedVisible.Height >= movedRect.Height
+                ? "moved"
+                : "failed";
+        }
+
+        private static void ActivateWindow(IntPtr window)
+        {
             var foreground = DesktopNative.GetForegroundWindow();
             int foregroundProcessId;
             var foregroundThread = foreground == IntPtr.Zero
@@ -1184,12 +3072,6 @@ namespace DesktopTwinSessionAgent
             {
                 throw new AgentOperationException("focus_failed", "Windows 拒绝切换前台窗口。");
             }
-
-            return new Dictionary<string, object>
-            {
-                { "windowId", window.ToInt64() },
-                { "title", GetWindowTitle(window) }
-            };
         }
 
         public static object CloseWindow(Dictionary<string, object> args)
@@ -1536,6 +3418,149 @@ namespace DesktopTwinSessionAgent
             }
         }
 
+        public static object KillProcessTree(Dictionary<string, object> args)
+        {
+            var processId = GetInt(args, "processId", 1, Int32.MaxValue);
+            if (processId == Process.GetCurrentProcess().Id)
+            {
+                throw new AgentOperationException("invalid_process", "不能结束后台代理自身。");
+            }
+
+            try
+            {
+                using (var process = Process.GetProcessById(processId))
+                {
+                    if (process.SessionId != Process.GetCurrentProcess().SessionId)
+                    {
+                        throw new AgentOperationException(
+                            "invalid_process",
+                            "只允许结束后台分身会话内的进程。");
+                    }
+                }
+            }
+            catch (AgentOperationException)
+            {
+                throw;
+            }
+            catch (Exception exception)
+            {
+                throw new AgentOperationException(
+                    "invalid_process",
+                    "无法确认目标进程: " + exception.Message);
+            }
+
+            var output = String.Empty;
+            var exitCode = -1;
+            try
+            {
+                var startInfo = new ProcessStartInfo
+                {
+                    FileName = "taskkill.exe",
+                    Arguments = "/PID " + processId + " /T /F",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (var killer = Process.Start(startInfo))
+                {
+                    if (killer != null)
+                    {
+                        // 同步 ReadToEnd 会在输出流不关闭时永久阻塞控制线程；
+                        // 改为并发异步读取并共用有界截止时间。
+                        var stdoutTask = killer.StandardOutput.ReadToEndAsync();
+                        var stderrTask = killer.StandardError.ReadToEndAsync();
+                        stdoutTask.ContinueWith(
+                            delegate(Task<string> t) { var ignored = t.Exception; },
+                            TaskContinuationOptions.OnlyOnFaulted);
+                        stderrTask.ContinueWith(
+                            delegate(Task<string> t) { var ignored = t.Exception; },
+                            TaskContinuationOptions.OnlyOnFaulted);
+                        if (!killer.WaitForExit(8000))
+                        {
+                            try
+                            {
+                                killer.Kill();
+                            }
+                            catch (Exception)
+                            {
+                            }
+
+                            killer.WaitForExit(2000);
+                        }
+
+                        var readCompleted = false;
+                        try
+                        {
+                            readCompleted = Task.WaitAll(
+                                new Task[] { stdoutTask, stderrTask },
+                                2000);
+                        }
+                        catch (AggregateException)
+                        {
+                        }
+
+                        if (readCompleted)
+                        {
+                            try
+                            {
+                                output = stdoutTask.Result + stderrTask.Result;
+                            }
+                            catch (Exception)
+                            {
+                                output = "读取进程树清理输出失败。";
+                            }
+                        }
+                        else
+                        {
+                            output = "进程树清理输出读取超时。";
+                        }
+
+                        try
+                        {
+                            if (killer.HasExited)
+                            {
+                                exitCode = killer.ExitCode;
+                            }
+                        }
+                        catch (Exception)
+                        {
+                        }
+                    }
+                }
+            }
+            catch (Exception exception)
+            {
+                output = exception.Message;
+            }
+
+            var alive = true;
+            try
+            {
+                using (var process = Process.GetProcessById(processId))
+                {
+                    alive = !process.HasExited;
+                    if (alive)
+                    {
+                        process.Kill();
+                        alive = !process.WaitForExit(3000);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                alive = false;
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "processId", processId },
+                { "terminated", !alive },
+                { "taskkillExitCode", exitCode },
+                { "output", output }
+            };
+        }
+
         public static object ClipboardRead()
         {
             return RetryClipboard(delegate
@@ -1654,14 +3679,108 @@ namespace DesktopTwinSessionAgent
             SendMouseInput(0, 0, 0, flags);
         }
 
-        private static void SendMousePress(uint down, uint up)
+        private static void PostBackgroundClick(
+            IntPtr window,
+            int x,
+            int y,
+            string button,
+            int clicks,
+            int holdMs)
+        {
+            if (BackgroundClickWouldBeDropped(window))
+            {
+                throw new AgentOperationException(
+                    "background_unavailable",
+                    "目标窗口类 '" + GetWindowClass(window)
+                    + "' 不支持可靠的后台点击；请改用 delivery=foreground。");
+            }
+
+            uint downMessage;
+            uint upMessage;
+            var keyState = 0;
+            switch ((button ?? "left").ToLowerInvariant())
+            {
+                case "left":
+                    downMessage = DesktopNative.WmLButtonDown;
+                    upMessage = DesktopNative.WmLButtonUp;
+                    keyState = 0x0001;
+                    break;
+                case "right":
+                    downMessage = DesktopNative.WmRButtonDown;
+                    upMessage = DesktopNative.WmRButtonUp;
+                    keyState = 0x0002;
+                    break;
+                case "middle":
+                    downMessage = DesktopNative.WmMButtonDown;
+                    upMessage = DesktopNative.WmMButtonUp;
+                    keyState = 0x0010;
+                    break;
+                default:
+                    throw new AgentOperationException(
+                        "invalid_arguments",
+                        "button 必须是 left、right 或 middle。");
+            }
+
+            var lParam = (IntPtr)((y << 16) | (x & 0xFFFF));
+            for (var i = 0; i < clicks; i++)
+            {
+                InputExecutionContext.ThrowIfStopped();
+                PostBackgroundMessage(window, DesktopNative.WmMouseMove, IntPtr.Zero, lParam);
+                PostBackgroundMessage(window, downMessage, new IntPtr(keyState), lParam);
+                try
+                {
+                    WaitCancellable(holdMs);
+                }
+                finally
+                {
+                    // 即使按住期间被取消，也必须向目标窗口补发抬起消息。
+                    PostBackgroundMessage(window, upMessage, IntPtr.Zero, lParam);
+                }
+
+                if (i + 1 < clicks)
+                {
+                    WaitCancellable(70);
+                }
+            }
+        }
+
+        private static void PostBackgroundMessage(
+            IntPtr window,
+            uint message,
+            IntPtr wParam,
+            IntPtr lParam)
+        {
+            if (!DesktopNative.PostMessage(window, message, wParam, lParam))
+            {
+                throw new AgentOperationException(
+                    "background_not_supported",
+                    "目标窗口拒绝后台鼠标消息。");
+            }
+        }
+
+        private static void WaitCancellable(int milliseconds)
+        {
+            var remaining = Math.Max(0, milliseconds);
+            while (remaining > 0)
+            {
+                InputExecutionContext.ThrowIfStopped();
+                var slice = Math.Min(remaining, 50);
+                Thread.Sleep(slice);
+                remaining -= slice;
+            }
+
+            // 最后一片结束后再检查一次，避免取消后仍继续下一次投递或返回成功。
+            InputExecutionContext.ThrowIfStopped();
+        }
+
+        private static void SendMousePress(uint down, uint up, int holdMs = 20)
         {
             var downSent = false;
             try
             {
                 SendMouse(down);
                 downSent = true;
-                Thread.Sleep(20);
+                WaitCancellable(holdMs);
                 SendMouse(up);
                 downSent = false;
             }
@@ -1681,13 +3800,14 @@ namespace DesktopTwinSessionAgent
             }
         }
 
-        private static void SendKeyPress(int virtualKey, bool extended)
+        private static void SendKeyPress(int virtualKey, bool extended, int holdMs = 0)
         {
             var downSent = false;
             try
             {
                 SendVirtualKey(virtualKey, extended, true);
                 downSent = true;
+                WaitCancellable(holdMs);
                 SendVirtualKey(virtualKey, extended, false);
                 downSent = false;
             }
@@ -1822,6 +3942,90 @@ namespace DesktopTwinSessionAgent
             }
 
             throw new AgentOperationException("invalid_arguments", "button 必须是 left、right 或 middle。");
+        }
+
+        /// <summary>
+        /// 工具带 windowId 时，x/y 按窗口客户区坐标解释，并换算成分身桌面屏幕坐标。
+        /// 需要时先恢复最小化窗口并按 activate 拉前台，避免把输入送到错误的窗口。
+        /// </summary>
+        private static Point ResolveWindowPoint(
+            Dictionary<string, object> args,
+            int x,
+            int y,
+            out long windowId)
+        {
+            windowId = 0;
+            if (!HasValue(args, "windowId"))
+            {
+                return new Point(x, y);
+            }
+
+            var window = GetWindow(args);
+            windowId = window.ToInt64();
+            EnsureTargetWindowReady(args, window);
+
+            DesktopNative.Rect client;
+            if (!DesktopNative.GetClientRect(window, out client))
+            {
+                throw new AgentOperationException("invalid_window", "无法读取窗口客户区。");
+            }
+
+            var clientWidth = client.Right - client.Left;
+            var clientHeight = client.Bottom - client.Top;
+            if (x < 0 || y < 0 || x >= clientWidth || y >= clientHeight)
+            {
+                throw new AgentOperationException(
+                    "invalid_coordinates",
+                    "窗口坐标超出客户区 (" + clientWidth + " x " + clientHeight + ")。");
+            }
+
+            var origin = new DesktopNative.Point { X = 0, Y = 0 };
+            if (!DesktopNative.ClientToScreen(window, ref origin))
+            {
+                throw new AgentOperationException("invalid_window", "无法换算窗口客户区坐标。");
+            }
+
+            return new Point(origin.X + x, origin.Y + y);
+        }
+
+        private static void AddPointDetails(
+            Dictionary<string, object> result,
+            long windowId,
+            Point screenPoint)
+        {
+            result["screenX"] = screenPoint.X;
+            result["screenY"] = screenPoint.Y;
+            if (windowId != 0)
+            {
+                result["windowId"] = windowId;
+            }
+        }
+
+        private static void EnsureTargetWindowReady(
+            Dictionary<string, object> args,
+            IntPtr window)
+        {
+            if (DesktopNative.IsIconic(window))
+            {
+                DesktopNative.ShowWindow(window, DesktopNative.SwRestore);
+                Thread.Sleep(80);
+            }
+
+            if (GetBool(args, "activate", true))
+            {
+                ActivateWindow(window);
+            }
+        }
+
+        private static void PrepareKeyboardTarget(Dictionary<string, object> args)
+        {
+            if (!HasValue(args, "windowId"))
+            {
+                return;
+            }
+
+            var window = GetWindow(args);
+            EnsureTargetWindowReady(args, window);
         }
 
         private static IntPtr GetWindow(Dictionary<string, object> args)
@@ -2119,6 +4323,136 @@ namespace DesktopTwinSessionAgent
 
             public uint Down;
             public uint Up;
+        }
+    }
+
+    /// <summary>
+    /// 窗口类名到应用类型和后台投递能力的统一映射。拒绝矩阵必须与
+    /// <see cref="DesktopOperations"/> 和 <see cref="UiaOperations"/> 的实际
+    /// 投递逻辑共用，避免 window_list 的提示与实际结果不一致。
+    /// </summary>
+    internal static class SessionAgentWindowTraits
+    {
+        public static string GetAppKind(string className)
+        {
+            if (String.IsNullOrEmpty(className))
+            {
+                return "unknown";
+            }
+
+            if (className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
+            {
+                return "chromium";
+            }
+
+            if (className.StartsWith("HwndWrapper", StringComparison.Ordinal))
+            {
+                return "wpf";
+            }
+
+            if (className == "TkTopLevel"
+                || className.StartsWith("TkTopLevel.", StringComparison.Ordinal))
+            {
+                return "tk";
+            }
+
+            if (className.StartsWith("gdkWindow", StringComparison.Ordinal)
+                || className.StartsWith("gdkSurface", StringComparison.Ordinal))
+            {
+                return "gtk";
+            }
+
+            if (className == "#32770")
+            {
+                return "dialog";
+            }
+
+            if (className == "ApplicationFrameWindow"
+                || className == "Windows.UI.Core.CoreWindow")
+            {
+                return "uwp";
+            }
+
+            return "win32";
+        }
+
+        public static bool IsBackgroundClickUnsupported(string className)
+        {
+            if (String.IsNullOrEmpty(className))
+            {
+                return false;
+            }
+
+            return className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)
+                   || className.StartsWith("HwndWrapper", StringComparison.Ordinal)
+                   || className == "TkTopLevel"
+                   || className.StartsWith("TkTopLevel.", StringComparison.Ordinal)
+                   || className.StartsWith("gdkWindow", StringComparison.Ordinal)
+                   || className.StartsWith("gdkSurface", StringComparison.Ordinal);
+        }
+
+        public static bool IsBackgroundTextUnsupported(string className)
+        {
+            if (String.IsNullOrEmpty(className))
+            {
+                return false;
+            }
+
+            return className.StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase)
+                   || className.StartsWith("HwndWrapper", StringComparison.Ordinal)
+                   || className == "TkTopLevel"
+                   || className.StartsWith("TkTopLevel.", StringComparison.Ordinal);
+        }
+
+        public static string GetBackgroundSupport(string className, bool click)
+        {
+            if (String.IsNullOrEmpty(className))
+            {
+                return "unknown";
+            }
+
+            var unsupported = click
+                ? IsBackgroundClickUnsupported(className)
+                : IsBackgroundTextUnsupported(className);
+            return unsupported ? "unsupported" : "supported";
+        }
+    }
+
+    /// <summary>
+    /// 输入线程的线程级取消/截止时间上下文；键鼠循环在关键位置调用
+    /// <see cref="ThrowIfStopped"/>，取消时仍由各自的 finally 释放按键。
+    /// </summary>
+    internal static class InputExecutionContext
+    {
+        [ThreadStatic]
+        private static CancellationToken _token;
+
+        [ThreadStatic]
+        private static long _deadlineTicks;
+
+        public static void Enter(CancellationToken token, long deadlineTicks)
+        {
+            _token = token;
+            _deadlineTicks = deadlineTicks;
+        }
+
+        public static void Exit()
+        {
+            _token = CancellationToken.None;
+            _deadlineTicks = 0;
+        }
+
+        public static void ThrowIfStopped()
+        {
+            if (_token.IsCancellationRequested)
+            {
+                throw new AgentOperationException("cancelled", "输入已取消。");
+            }
+
+            if (_deadlineTicks > 0 && Stopwatch.GetTimestamp() >= _deadlineTicks)
+            {
+                throw new AgentOperationException("input_timeout", "输入超过截止时间。");
+            }
         }
     }
 }

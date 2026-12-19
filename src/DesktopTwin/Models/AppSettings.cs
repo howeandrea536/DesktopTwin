@@ -342,6 +342,17 @@ public sealed class McpSettings
     /// 主进程与分身代理之间的命名管道名。为空时生成随机值。
     /// </summary>
     public string PipeName { get; set; } = string.Empty;
+
+    /// <summary>
+    /// 是否允许 MCP 使用宿主侧 RDP 控件窗口截图（transport=rdp 及 auto 的 RDP 回退）。
+    /// 该路径通过 Windows.Graphics.Capture 捕获，可能绕过子会话内的截图阻止；默认允许。
+    /// </summary>
+    public bool AllowRdpScreenshot { get; set; } = true;
+
+    /// <summary>
+    /// 纯文本模式：不返回截图图像，observe/act 不附带截图。
+    /// </summary>
+    public bool TextOnly { get; set; }
 }
 
 /// <summary>

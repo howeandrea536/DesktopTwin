@@ -45,6 +45,7 @@ internal sealed class SessionAgentService : IDisposable
     private const string AgentResourceName = "DesktopTwin.Agent.exe";
     private const string RequestFileName = "uu-switch-request.json";
     private const string HeartbeatFileName = "session-agent-heartbeat.txt";
+    private const string ControlHeartbeatFileName = "session-agent-control-heartbeat.txt";
     private const string AgentLogFileName = "session-agent.log";
 
     /// <summary>
@@ -65,6 +66,12 @@ internal sealed class SessionAgentService : IDisposable
     /// 心跳超过这个年龄就当代理卡住了。代理每 2 秒写一次，容错 15 次。
     /// </summary>
     private static readonly TimeSpan HeartbeatFreshWindow = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// 控制面心跳超过这个年龄就认定控制通道卡死。代理控制线程每 2 秒刷新，
+    /// 单个请求/输入超过 45 秒时停止刷新。
+    /// </summary>
+    private static readonly TimeSpan ControlHeartbeatFreshWindow = TimeSpan.FromSeconds(60);
 
     /// <summary>
     /// 心跳最多每 2 秒读一次：状态轮询是 500ms 一次，每次开文件既浪费又增加冲突概率。
@@ -142,6 +149,9 @@ internal sealed class SessionAgentService : IDisposable
     private ChildSessionIdentity? _acceptedLimitedFallbackIdentity;
     private string? _hotkeyArgument;
     private string? _controlPipeArgument;
+    private volatile string? _runningControlPipe;
+    private bool _hasInstalledArguments;
+    private readonly Func<string?>? _controlPipeProvider;
 
     /// <summary>连续读心跳失败的次数；成功一次就清零。</summary>
     private int _consecutiveHeartbeatReadFailures;
@@ -149,6 +159,11 @@ internal sealed class SessionAgentService : IDisposable
     /// <summary>心跳读取结果缓存（2 秒）。</summary>
     private long _lastHeartbeatCheckTicks = -100_000;
     private bool _lastHeartbeatFresh;
+
+    /// <summary>控制面心跳读取失败次数与缓存。</summary>
+    private int _consecutiveControlHeartbeatReadFailures;
+    private long _lastControlHeartbeatCheckTicks = -100_000;
+    private bool _lastControlHeartbeatFresh;
 
     /// <summary>进程探测结果缓存（3 秒）。</summary>
     private long _lastAgentProbeTicks = -100_000;
@@ -207,11 +222,13 @@ internal sealed class SessionAgentService : IDisposable
         string? legacyAgentPath = null,
         ISessionAgentStartupRegistration? startupRegistration = null,
         Func<AgentStopResult>? stopIsolatedAgent = null,
-        string? shellGatePath = null)
+        string? shellGatePath = null,
+        Func<string?>? controlPipeProvider = null)
     {
         _dispatcher = dispatcher;
         _stopIsolatedAgent = stopIsolatedAgent ?? StopAgentForStartupIsolation;
         _shellGatePath = shellGatePath ?? DefaultShellGatePath;
+        _controlPipeProvider = controlPipeProvider;
         _dataDirectory = dataDirectory
             ?? Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -422,6 +439,11 @@ internal sealed class SessionAgentService : IDisposable
     public string HeartbeatPath => Path.Combine(_dataDirectory, HeartbeatFileName);
 
     /// <summary>
+    /// 控制面心跳文件路径。
+    /// </summary>
+    public string ControlHeartbeatPath => Path.Combine(_dataDirectory, ControlHeartbeatFileName);
+
+    /// <summary>
     /// 释放并验证替代资源管理器的外壳门卫。该动作与热键、MCP 是否启用无关：
     /// 只要主程序可能连接分身，RDP 的 StartProgram 就必须指向一个已验证的本地程序。
     /// </summary>
@@ -613,7 +635,13 @@ internal sealed class SessionAgentService : IDisposable
             var currentRun = ReadRunKey();
             var isManagedRun = _manageLegacyDefaultInstallation
                 && IsManagedAgentRunValue(currentRun, AgentPath, _legacyAgentPath);
-            var arguments = BuildAgentArguments();
+            // 安装流程必须使用本次传入的 nextHotkey/nextControlPipe，不能走启动路径的
+            // 动态 provider 回读，避免把未安装成功的参数写进注册信息。
+            var installProcess = Process.GetCurrentProcess();
+            var arguments = BuildAgentArguments(
+                nextHotkey,
+                nextControlPipe,
+                installProcess.SessionId);
             var startupPlan = PlanStartupSynchronization(
                 updateStartupEntry,
                 isManagedRun,
@@ -680,6 +708,7 @@ internal sealed class SessionAgentService : IDisposable
             return false;
         }
 
+        _hasInstalledArguments = true;
         return true;
     }
 
@@ -881,11 +910,15 @@ internal sealed class SessionAgentService : IDisposable
                 return false;
             }
 
+            // 本次启动只解析一次控制管道：管理员尝试、普通权限回退和启动后的
+            // 握手必须使用同一个管道名，避免 _controlPipeArgument 尚未同步时
+            // 启动任务带管道而握手检查被跳过。
+            var launchControlPipe = ResolveControlPipeForLaunch();
             var ok = ChildSessionProcessLauncher.RunInSession(
                 identity.SessionId,
                 identity.LogonTimeUtc,
                 AgentPath,
-                BuildManagedAgentArguments(identity),
+                BuildManagedAgentArguments(identity, launchControlPipe),
                 taskNamePrefix: "DesktopTwin-SessionAgent-",
                 runAsAdministrator: true);
             var fallbackUsed = false;
@@ -896,7 +929,7 @@ internal sealed class SessionAgentService : IDisposable
                     identity.SessionId,
                     identity.LogonTimeUtc,
                     AgentPath,
-                    BuildManagedAgentArguments(identity),
+                    BuildManagedAgentArguments(identity, launchControlPipe),
                     taskNamePrefix: "DesktopTwin-SessionAgent-",
                     runAsAdministrator: false);
                 fallbackUsed = ok;
@@ -949,8 +982,8 @@ internal sealed class SessionAgentService : IDisposable
             // 身份对应的管道握手成功，否则停止本次实例，不能把没有控制
             // 通道的代理报告为在线。
             if (ok
-                && !string.IsNullOrWhiteSpace(_controlPipeArgument)
-                && !TryProbeControlPipe(_controlPipeArgument))
+                && !string.IsNullOrWhiteSpace(launchControlPipe)
+                && !TryProbeControlPipe(launchControlPipe))
             {
                 AppLog.Warn("分身端控制管道未能完成握手，停止本次启动的代理。");
                 TryStopExistingAgentProcess(identity, out _);
@@ -963,6 +996,9 @@ internal sealed class SessionAgentService : IDisposable
 
             if (ok)
             {
+                // 记录本次实际启动并完成握手的运行实例管道；它可能来自看门狗
+                // 启动前重新读取的 provider，不能反向覆盖已安装配置快照。
+                _runningControlPipe = launchControlPipe;
                 if (fallbackUsed)
                 {
                     // 通知必须等身份和控制通道都确认后再发布，避免过期会话
@@ -1053,7 +1089,40 @@ internal sealed class SessionAgentService : IDisposable
             return false;
         }
 
-        return IsHeartbeatFresh();
+        if (!IsHeartbeatFresh())
+        {
+            return false;
+        }
+
+        // 仅当运行实例安装了 MCP 控制管道时才要求控制心跳；纯热键代理没有控制服务器。
+        return string.IsNullOrWhiteSpace(GetRunningControlPipe())
+               || IsControlHeartbeatFresh();
+    }
+
+    /// <summary>
+    /// 进程心跳仍新鲜但控制面心跳已过期：说明代理进程活着，控制线程/输入
+    /// 队列可能卡死。此时应允许结束旧进程并重启，而不是像普通心跳停滞那样跳过。
+    /// </summary>
+    public bool ShouldRestartUnresponsiveAgent()
+    {
+        if (_disposed
+            || string.IsNullOrWhiteSpace(GetRunningControlPipe())
+            || !HasLiveAgentProcess())
+        {
+            return false;
+        }
+
+        if (!IsHeartbeatFresh())
+        {
+            return false;
+        }
+
+        return !IsControlHeartbeatFresh();
+    }
+
+    public void RequestRestart()
+    {
+        NeedsRestart = true;
     }
 
     /// <summary>
@@ -1741,6 +1810,49 @@ internal sealed class SessionAgentService : IDisposable
         return age >= TimeSpan.Zero && age < HeartbeatFreshWindow;
     }
 
+    private bool IsControlHeartbeatFresh()
+    {
+        var now = Environment.TickCount64;
+        if (now - _lastControlHeartbeatCheckTicks < (long)HeartbeatCheckInterval.TotalMilliseconds)
+        {
+            return _lastControlHeartbeatFresh;
+        }
+
+        _lastControlHeartbeatCheckTicks = now;
+        _lastControlHeartbeatFresh = ProbeControlHeartbeat();
+        return _lastControlHeartbeatFresh;
+    }
+
+    private bool ProbeControlHeartbeat()
+    {
+        long unixSeconds;
+        try
+        {
+            using var stream = new FileStream(
+                ControlHeartbeatPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, Encoding.UTF8);
+            if (!long.TryParse(reader.ReadToEnd().Trim(), out unixSeconds))
+            {
+                _consecutiveControlHeartbeatReadFailures = 0;
+                return false;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _consecutiveControlHeartbeatReadFailures++;
+            AppLog.Info(
+                $"读取分身端控制心跳失败（第 {_consecutiveControlHeartbeatReadFailures} 次）：{exception.Message}");
+            return _consecutiveControlHeartbeatReadFailures < HeartbeatReadFailureLimit;
+        }
+
+        _consecutiveControlHeartbeatReadFailures = 0;
+        var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(unixSeconds);
+        return age >= TimeSpan.Zero && age < ControlHeartbeatFreshWindow;
+    }
+
     /// <summary>
     /// 启动项隔离期间停用热键/MCP 时，只停止当前子会话中精确匹配的代理。
     /// 不创建、不删除、不改写任何启动项或代理文件；当前根本没有子会话时是安全的空操作。
@@ -1895,6 +2007,7 @@ internal sealed class SessionAgentService : IDisposable
 
         TryDelete(RequestPath);
         TryDelete(HeartbeatPath);
+        TryDelete(ControlHeartbeatPath);
         TryDelete(Path.Combine(_dataDirectory, AgentLogFileName));
 
         if (removeShellGate && _manageLegacyDefaultInstallation)
@@ -1908,6 +2021,9 @@ internal sealed class SessionAgentService : IDisposable
             }
         }
 
+        _hasInstalledArguments = false;
+        _controlPipeArgument = null;
+        _runningControlPipe = null;
         return true;
     }
 
@@ -2043,13 +2159,48 @@ internal sealed class SessionAgentService : IDisposable
         _dispatcher.BeginInvoke(() => SwitchRequested?.Invoke(this, EventArgs.Empty));
     }
 
-    private string BuildAgentArguments()
+    /// <summary>
+    /// 返回当前运行实例真正使用的控制管道：优先使用最近一次启动握手确认的
+    /// 管道，未记录时退回已安装配置。两者分开保存，避免看门狗提前启动时
+    /// 把临时解析值写进安装快照，也避免在线检查把已带管道的代理解释成纯热键。
+    /// </summary>
+    private string? GetRunningControlPipe()
     {
-        var process = Process.GetCurrentProcess();
-        return BuildAgentArguments(
-            _hotkeyArgument,
-            _controlPipeArgument,
-            process.SessionId);
+        var running = _runningControlPipe;
+        return !string.IsNullOrWhiteSpace(running)
+            ? running
+            : _controlPipeArgument;
+    }
+
+    /// <summary>
+    /// 拉起代理前重新读取当前 MCP 控制管道，避免应用启动时尚未执行
+    /// <see cref="EnsureInstalled"/>、但看门狗已经重启代理的竞态：那种情况下
+    /// 旧实现会用一个没有 --control-pipe 的命令行拉起代理，MCP 永久超时。
+    /// </summary>
+    private string? ResolveControlPipeForLaunch()
+    {
+        // 已成功安装过参数时，启动路径必须沿用已安装快照；否则更新失败回滚后，
+        // 看门狗会把未落地的新管道传给旧代理，导致 MCP 永久连接失败。
+        if (_hasInstalledArguments)
+        {
+            return _controlPipeArgument;
+        }
+
+        if (_controlPipeProvider is null)
+        {
+            return _controlPipeArgument;
+        }
+
+        try
+        {
+            var current = _controlPipeProvider();
+            return string.IsNullOrWhiteSpace(current) ? null : current;
+        }
+        catch (Exception exception)
+        {
+            AppLog.Warn("读取当前 MCP 控制管道失败，沿用上次安装参数。", exception);
+            return _controlPipeArgument;
+        }
     }
 
     /// <summary>
@@ -2057,7 +2208,9 @@ internal sealed class SessionAgentService : IDisposable
     /// 自启项不携带这组参数，因为它必须能在下一次登录时启动；只有宿主主动
     /// 拉起的代理才需要证明自己仍运行在预期的那个会话里。
     /// </summary>
-    private string BuildManagedAgentArguments(ChildSessionIdentity identity)
+    private string BuildManagedAgentArguments(
+        ChildSessionIdentity identity,
+        string? controlPipe)
     {
         if (!identity.IsComplete)
         {
@@ -2067,7 +2220,7 @@ internal sealed class SessionAgentService : IDisposable
         var process = Process.GetCurrentProcess();
         return BuildAgentArguments(
             _hotkeyArgument,
-            _controlPipeArgument,
+            controlPipe,
             process.SessionId,
             identity.SessionId,
             identity.LogonTimeUtc);

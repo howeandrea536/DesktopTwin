@@ -54,7 +54,10 @@ internal sealed class McpLoopbackServer : IDisposable
         Func<string?> pipeNameProvider,
         IMcpAgentBridge? agentBridge = null,
         Action<TcpListener>? stopListener = null,
-        IMcpHostController? hostController = null)
+        IMcpHostController? hostController = null,
+        bool textOnly = false,
+        Func<bool>? textOnlyProvider = null,
+        Func<bool>? allowRdpScreenshotProvider = null)
     {
         if (!McpSecretStore.IsSafeToken(accessToken))
         {
@@ -67,7 +70,10 @@ internal sealed class McpLoopbackServer : IDisposable
         _handler = new McpProtocolHandler(
             agentBridge ?? new SessionAgentControlClient(),
             pipeNameProvider,
-            hostController);
+            hostController,
+            textOnly: textOnly,
+            textOnlyProvider: textOnlyProvider,
+            allowRdpScreenshotProvider: allowRdpScreenshotProvider);
         _stopListener = stopListener ?? (static listener => listener.Stop());
         PreferredPort = preferredPort;
     }
@@ -138,6 +144,15 @@ internal sealed class McpLoopbackServer : IDisposable
 
         try
         {
+            try
+            {
+                _handler.CancelAllTerminalOperations();
+            }
+            catch (Exception exception)
+            {
+                AppLog.Warn("取消后台终端操作失败。", exception);
+            }
+
             cancellation?.Cancel();
             if (listener is not null)
             {

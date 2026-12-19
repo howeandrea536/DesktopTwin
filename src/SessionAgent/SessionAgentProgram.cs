@@ -47,6 +47,7 @@ namespace DesktopTwinSessionAgent
         private static string _dataDirectory;
         private static string _requestPath;
         private static string _heartbeatPath;
+        private static string _controlHeartbeatPath;
         private static string _logPath;
 
         private static Mutex _mutex;
@@ -420,6 +421,7 @@ namespace DesktopTwinSessionAgent
                 "DesktopTwin");
             _requestPath = Path.Combine(_dataDirectory, "uu-switch-request.json");
             _heartbeatPath = Path.Combine(_dataDirectory, "session-agent-heartbeat.txt");
+            _controlHeartbeatPath = Path.Combine(_dataDirectory, "session-agent-control-heartbeat.txt");
             _logPath = Path.Combine(_dataDirectory, "session-agent.log");
 
             SessionAgentArguments parsed = SessionAgentArguments.Parse(args);
@@ -769,7 +771,8 @@ namespace DesktopTwinSessionAgent
                 var server = new SessionAgentControlServer(
                     controlPipe,
                     hostSessionId,
-                    Log);
+                    Log,
+                    _controlHeartbeatPath);
                 server.Start();
                 _controlServer = server;
                 Log("MCP 控制管道已启动。");

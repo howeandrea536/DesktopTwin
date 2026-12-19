@@ -721,6 +721,19 @@ namespace DesktopTwinSessionAgent
         private static bool TryIsTokenHighIntegrity(IntPtr token, out bool high)
         {
             high = false;
+            int rid;
+            if (!TryGetTokenIntegrityRid(token, out rid))
+            {
+                return false;
+            }
+
+            high = rid >= SecurityMandatoryHighRid;
+            return true;
+        }
+
+        private static bool TryGetTokenIntegrityRid(IntPtr token, out int rid)
+        {
+            rid = 0;
             int length;
             GetTokenInformation(
                 token,
@@ -774,12 +787,70 @@ namespace DesktopTwinSessionAgent
                     return false;
                 }
 
-                high = Marshal.ReadInt32(ridPointer) >= SecurityMandatoryHighRid;
+                rid = Marshal.ReadInt32(ridPointer);
                 return true;
             }
             finally
             {
                 Marshal.FreeHGlobal(buffer);
+            }
+        }
+
+        /// <summary>
+        /// 读取当前代理进程的完整性级别 RID，用于判断能否向目标窗口投递输入。
+        /// </summary>
+        public static bool TryGetCurrentIntegrityRid(out int rid)
+        {
+            rid = 0;
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), TokenQuery, out token))
+            {
+                return false;
+            }
+
+            try
+            {
+                return TryGetTokenIntegrityRid(token, out rid);
+            }
+            finally
+            {
+                CloseHandle(token);
+            }
+        }
+
+        /// <summary>
+        /// 读取目标进程的完整性级别 RID。跨权限或受保护进程会返回 false。
+        /// </summary>
+        public static bool TryGetProcessIntegrityRid(int processId, out int rid)
+        {
+            rid = 0;
+            var process = OpenProcess(
+                ProcessQueryLimitedInformation,
+                false,
+                processId);
+            if (process == IntPtr.Zero)
+            {
+                return false;
+            }
+
+            IntPtr token = IntPtr.Zero;
+            try
+            {
+                if (!OpenProcessToken(process, TokenQuery, out token))
+                {
+                    return false;
+                }
+
+                return TryGetTokenIntegrityRid(token, out rid);
+            }
+            finally
+            {
+                if (token != IntPtr.Zero)
+                {
+                    CloseHandle(token);
+                }
+
+                CloseHandle(process);
             }
         }
     }

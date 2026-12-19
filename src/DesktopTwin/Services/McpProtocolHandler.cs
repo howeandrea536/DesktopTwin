@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -14,7 +15,7 @@ namespace DesktopTwin.Services;
 /// <summary>
 /// 无状态 Streamable HTTP MCP 的 JSON-RPC 处理核心。
 /// </summary>
-internal sealed class McpProtocolHandler
+internal sealed partial class McpProtocolHandler
 {
     public const string LatestProtocolVersion = "2025-06-18";
     internal const int MaxBatchItems = 16;
@@ -32,15 +33,100 @@ internal sealed class McpProtocolHandler
     private readonly Func<string?> _pipeNameProvider;
     private readonly IMcpHostController? _hostController;
 
+    private static readonly JsonSerializerOptions IndentedJson = new()
+    {
+        WriteIndented = true
+    };
+
+    internal const int RequiredAgentApiVersion = 2;
+
+    private readonly object _snapshotLock = new();
+    private readonly Dictionary<string, SnapshotState> _snapshots = new(StringComparer.Ordinal);
+    private readonly Queue<string> _snapshotOrder = new();
+    private const int MaxSnapshots = 16;
+    private static readonly TimeSpan SnapshotLifetime = TimeSpan.FromMinutes(5);
+
+    private readonly object _metricsLock = new();
+    private readonly Queue<JsonObject> _recentCalls = new();
+    private readonly Dictionary<string, ToolStat> _toolStats = new(StringComparer.Ordinal);
+    private JsonObject? _lastScreenshot;
+    private JsonObject? _lastUia;
+
+    private sealed class ToolStat
+    {
+        public long Count { get; set; }
+
+        public long Failures { get; set; }
+
+        public long Timeouts { get; set; }
+
+        public long TotalMs { get; set; }
+
+        public long MaxMs { get; set; }
+    }
+
+    private readonly McpProcedureStore _procedureStore;
+    private readonly object _procedureLock = new();
+    private readonly bool _textOnly;
+    private readonly Func<bool>? _textOnlyProvider;
+    private readonly bool _allowRdpScreenshot;
+    private readonly Func<bool>? _allowRdpScreenshotProvider;
+    private McpProcedure? _recording;
+    private bool _recordingOverwrite;
+    private bool _replaying;
+
+    private sealed class SnapshotState
+    {
+        public SnapshotState(long? windowId, JsonObject? uia, bool projected)
+        {
+            WindowId = windowId;
+            Uia = uia;
+            Projected = projected;
+            CreatedAt = DateTimeOffset.UtcNow;
+        }
+
+        public long? WindowId { get; }
+
+        public JsonObject? Uia { get; }
+
+        /// <summary>保存的树是否经过折叠/查询投影，与客户端收到的树一致。</summary>
+        public bool Projected { get; }
+
+        public DateTimeOffset CreatedAt { get; }
+    }
+
     public McpProtocolHandler(
         IMcpAgentBridge agentBridge,
         Func<string?> pipeNameProvider,
-        IMcpHostController? hostController = null)
+        IMcpHostController? hostController = null,
+        McpProcedureStore? procedureStore = null,
+        string? browserStatePath = null,
+        bool textOnly = false,
+        Func<bool>? textOnlyProvider = null,
+        bool allowRdpScreenshot = true,
+        Func<bool>? allowRdpScreenshotProvider = null)
     {
         _agentBridge = agentBridge;
         _pipeNameProvider = pipeNameProvider;
         _hostController = hostController;
+        _textOnly = textOnly;
+        _textOnlyProvider = textOnlyProvider;
+        _allowRdpScreenshot = allowRdpScreenshot;
+        _allowRdpScreenshotProvider = allowRdpScreenshotProvider;
+        _procedureStore = procedureStore ?? new McpProcedureStore();
+        _browserStatePath = browserStatePath
+                            ?? Path.Combine(
+                                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                                "DesktopTwin",
+                                "browsers.json");
     }
+
+    /// <summary>运行时从设置读取，界面开关切换后无需重启 MCP 服务。</summary>
+    private bool IsTextOnly => _textOnlyProvider?.Invoke() ?? _textOnly;
+
+    /// <summary>是否允许宿主侧 RDP 截图及 auto 模式的 RDP 回退。</summary>
+    private bool IsRdpScreenshotAllowed =>
+        _allowRdpScreenshotProvider?.Invoke() ?? _allowRdpScreenshot;
 
     public async Task<JsonNode?> HandleAsync(
         JsonNode? message,
@@ -130,7 +216,7 @@ internal sealed class McpProtocolHandler
         }
 
         var parameters = parametersNode as JsonObject ?? new JsonObject();
-        return method switch
+        var response = method switch
         {
             "initialize" => Result(id, BuildInitializeResult(parameters)),
             "ping" => Result(id, new JsonObject()),
@@ -138,11 +224,48 @@ internal sealed class McpProtocolHandler
             {
                 ["tools"] = McpToolCatalog.ToJsonArray()
             }),
-            "tools/call" => await CallToolAsync(id, parameters, cancellationToken).ConfigureAwait(false),
+            "tools/call" => await InvokeToolAsync(id, parameters, cancellationToken).ConfigureAwait(false),
             "resources/list" => Result(id, new JsonObject { ["resources"] = new JsonArray() }),
             "prompts/list" => Result(id, new JsonObject { ["prompts"] = new JsonArray() }),
             _ => Error(id, -32601, "Method not found")
         };
+        return response is null ? null : ApplyTextOnly(response);
+    }
+
+    /// <summary>
+    /// text-only 模式下移除所有图片内容块，避免纯文本模型收到 base64。
+    /// 截图工具在调用入口已经短路，这里兜底 observe/act 的残留图片。
+    /// </summary>
+    private JsonObject ApplyTextOnly(JsonObject response)
+    {
+        if (!IsTextOnly
+            || response["result"] is not JsonObject result
+            || result["content"] is not JsonArray content)
+        {
+            return response;
+        }
+
+        var removed = false;
+        for (var index = content.Count - 1; index >= 0; index--)
+        {
+            if (content[index] is JsonObject item
+                && string.Equals(ReadString(item["type"]), "image", StringComparison.Ordinal))
+            {
+                content.RemoveAt(index);
+                removed = true;
+            }
+        }
+
+        if (removed)
+        {
+            content.Add(new JsonObject
+            {
+                ["type"] = "text",
+                ["text"] = "[image omitted: MCP text-only mode]"
+            });
+        }
+
+        return response;
     }
 
     private JsonObject BuildInitializeResult(JsonObject parameters)
@@ -166,172 +289,308 @@ internal sealed class McpProtocolHandler
             },
             ["instructions"] =
                 "Controls the isolated Windows child-session desktop hosted by DesktopTwin. "
-                + "Start with desktop_get_info and desktop_screenshot. Use desktop_list_windows before focusing or closing a window. "
+                + "Start with desktop_observe to get session geometry, windows, UIA elements and a screenshot in one call. "
+                + "Use desktop_act for one or more actions and desktop_wait_until instead of sleeping and polling. "
+                + "Use the lower-level desktop_mouse_*, desktop_keyboard_*, desktop_uia_* and desktop_screenshot tools only when an explicit single action is needed. "
                 + "Use desktop_session_* to start, log off, disconnect, reconnect, mute, resize or switch input mode. "
-                + "Use desktop_uia_* for accessibility automation and desktop_terminal_exec for shell commands (elevated=true for administrator). "
+                + "Use desktop_terminal_exec for shell commands (elevated=true for administrator). "
                 + "Mouse and keyboard tools inject inside the child session only. "
                 + "Coordinates are child-desktop screen coordinates; mouse and keyboard input never target the host desktop."
         };
     }
 
-    private async Task<JsonObject> CallToolAsync(
-        JsonNode? id,
-        JsonObject parameters,
-        CancellationToken cancellationToken)
+    private static void CopyIfPresent(JsonObject source, JsonObject destination, string key)
     {
-        var toolName = ReadString(parameters["name"]);
-        if (string.IsNullOrWhiteSpace(toolName))
+        if (source[key] is { } value)
         {
-            return Error(id, -32602, "tools/call 缺少 name。");
+            destination[key] = value.DeepClone();
+        }
+    }
+
+    private static string? ReadNullableString(JsonNode? node)
+    {
+        return node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;
+    }
+
+    private static double? ReadDouble(JsonNode? node)
+    {
+        if (node is not JsonValue jsonValue
+            || jsonValue.GetValueKind() != JsonValueKind.Number)
+        {
+            return null;
         }
 
-        if (!McpToolCatalog.Contains(toolName))
+        return jsonValue.TryGetValue<double>(out var value) ? value : null;
+    }
+
+    private static bool HasAnyRegion(JsonObject arguments) =>
+        arguments["left"] is not null
+        || arguments["top"] is not null
+        || arguments["width"] is not null
+        || arguments["height"] is not null;
+
+    private static bool TryGetWindowClientBounds(
+        JsonObject windowsPayload,
+        long windowId,
+        out int left,
+        out int top,
+        out int width,
+        out int height)
+    {
+        left = 0;
+        top = 0;
+        width = 0;
+        height = 0;
+        var windows = windowsPayload["windows"] as JsonArray;
+        if (windows is null)
         {
-            return Error(id, -32602, $"未知工具：{toolName}");
+            return false;
         }
 
-        var argumentsNode = parameters["arguments"];
-        if (argumentsNode is not null && argumentsNode is not JsonObject)
+        foreach (var node in windows)
         {
-            return Error(id, -32602, "tools/call 的 arguments 必须是 JSON 对象。");
-        }
-
-        var arguments = argumentsNode as JsonObject ?? new JsonObject();
-        var tool = McpToolCatalog.Tools.First(item => item.Name == toolName);
-        var argumentError = ValidateArguments(tool.InputSchema, arguments);
-        if (argumentError is not null)
-        {
-            return Error(id, -32602, argumentError);
-        }
-
-        var transport = ReadString(arguments["transport"]);
-        var rdpTransport = string.Equals(transport, "rdp", StringComparison.OrdinalIgnoreCase);
-        var autoTransport = string.Equals(transport, "auto", StringComparison.OrdinalIgnoreCase);
-        var screenshotTool = McpHostController.ScreenshotTools.Contains(toolName);
-        var screenshotNative = screenshotTool
-                               && string.Equals(
-                                   ReadString(arguments["scale"]),
-                                   "native",
-                                   StringComparison.OrdinalIgnoreCase);
-        var elevatableTool = McpHostController.ElevatableTools.Contains(toolName);
-        var elevated = ReadBoolean(arguments["elevated"]);
-
-        // 会话管理工具由主进程直接执行，不依赖分身端代理是否在线。
-        // 截图只有 transport=rdp 时走 WGC；进程工具只有 elevated=true 时走主进程。
-        if (_hostController is not null
-            && _hostController.Handles(toolName)
-            && (!screenshotTool || rdpTransport)
-            && (!elevatableTool || elevated))
-        {
-            return await ExecuteHostToolAsync(id, toolName, arguments, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        var pipeName = _pipeNameProvider();
-        if (string.IsNullOrWhiteSpace(pipeName))
-        {
-            // 分身代理不在线时，auto/rdp 截图仍可改走主进程的 RDP 捕获通道。
-            if (screenshotTool
-                && autoTransport
-                && screenshotNative
-                && _hostController is not null)
+            if (node is not JsonObject window
+                || ReadInteger(window["windowId"]) != windowId)
             {
-                return await ExecuteHostToolAsync(id, toolName, arguments, cancellationToken)
-                    .ConfigureAwait(false);
+                continue;
             }
 
-            return Result(id, ToolError("agent_unavailable", "分身控制通道尚未启动。"));
-        }
-
-        McpAgentResult agentResult;
-        try
-        {
-            using var document = JsonDocument.Parse(arguments.ToJsonString());
-            var argumentsElement = document.RootElement.Clone();
-            agentResult = await _agentBridge.ExecuteAsync(
-                pipeName,
-                toolName,
-                argumentsElement,
-                cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception exception)
-        {
-            AppLog.Warn($"MCP 工具 {toolName} 执行失败。", exception);
-            return Result(id, ToolError("agent_error", exception.Message));
-        }
-
-        if (!agentResult.Ok)
-        {
-            // auto 模式：代理截图失败时尝试主进程 RDP 捕获，给调用方一次
-            // 透明的回退机会。
-            if (_hostController is not null
-                && screenshotTool
-                && autoTransport
-                && screenshotNative)
+            var bounds = window["clientBounds"] as JsonObject
+                         ?? window["bounds"] as JsonObject;
+            if (bounds is null)
             {
-                var fallback = await _hostController
-                    .ExecuteAsync(toolName, arguments, cancellationToken)
-                    .ConfigureAwait(false);
-                if (fallback.Ok)
+                return false;
+            }
+
+            left = (int)(ReadInteger(bounds["left"]) ?? 0);
+            top = (int)(ReadInteger(bounds["top"]) ?? 0);
+            width = (int)(ReadInteger(bounds["width"]) ?? 0);
+            height = (int)(ReadInteger(bounds["height"]) ?? 0);
+            return width > 0 && height > 0;
+        }
+
+        return false;
+    }
+
+    private static bool TryGetScreenBounds(
+        JsonNode? infoNode,
+        out int left,
+        out int top,
+        out int width,
+        out int height)
+    {
+        left = 0;
+        top = 0;
+        width = 0;
+        height = 0;
+        if (infoNode is not JsonObject info
+            || info["virtualScreen"] is not JsonObject screen)
+        {
+            return false;
+        }
+
+        left = (int)(ReadInteger(screen["left"]) ?? 0);
+        top = (int)(ReadInteger(screen["top"]) ?? 0);
+        width = (int)(ReadInteger(screen["width"]) ?? 0);
+        height = (int)(ReadInteger(screen["height"]) ?? 0);
+        return width > 0 && height > 0;
+    }
+
+    private void RememberSnapshot(string id, long? windowId, JsonObject? uia, bool projected = false)
+    {
+        lock (_snapshotLock)
+        {
+            _snapshots[id] = new SnapshotState(windowId, uia, projected);
+            _snapshotOrder.Enqueue(id);
+            PurgeExpiredSnapshotsLocked();
+            while (_snapshots.Count > MaxSnapshots && _snapshotOrder.Count > 0)
+            {
+                _snapshots.Remove(_snapshotOrder.Dequeue());
+            }
+        }
+    }
+
+    private bool TryGetSnapshot(string id, out SnapshotState? state)
+    {
+        lock (_snapshotLock)
+        {
+            PurgeExpiredSnapshotsLocked();
+            if (_snapshots.TryGetValue(id, out state))
+            {
+                return true;
+            }
+
+            state = null;
+            return false;
+        }
+    }
+
+    private void PurgeExpiredSnapshotsLocked()
+    {
+        var now = DateTimeOffset.UtcNow;
+        while (_snapshotOrder.Count > 0)
+        {
+            var oldestId = _snapshotOrder.Peek();
+            if (_snapshots.TryGetValue(oldestId, out var snapshot)
+                && now - snapshot.CreatedAt <= SnapshotLifetime)
+            {
+                return;
+            }
+
+            _snapshotOrder.Dequeue();
+            _snapshots.Remove(oldestId);
+        }
+    }
+
+    private static JsonObject BuildUiaDiff(JsonObject previous, JsonObject current)
+    {
+        var previousElements = CollectUiaElements(previous);
+        var currentElements = CollectUiaElements(current);
+        var added = new JsonArray();
+        var changed = new JsonArray();
+        foreach (var pair in currentElements)
+        {
+            if (!previousElements.TryGetValue(pair.Key, out var oldElement))
+            {
+                added.Add(pair.Value.DeepClone());
+            }
+            else if (!JsonNode.DeepEquals(oldElement, pair.Value))
+            {
+                changed.Add(pair.Value.DeepClone());
+            }
+        }
+
+        var removed = new JsonArray();
+        foreach (var pair in previousElements)
+        {
+            if (!currentElements.ContainsKey(pair.Key))
+            {
+                removed.Add(pair.Key);
+            }
+        }
+
+        return new JsonObject
+        {
+            ["baseCount"] = previousElements.Count,
+            ["count"] = currentElements.Count,
+            ["added"] = added,
+            ["changed"] = changed,
+            ["removed"] = removed
+        };
+    }
+
+    private static Dictionary<long, JsonObject> CollectUiaElements(JsonObject uia)
+    {
+        var elements = new Dictionary<long, JsonObject>();
+        if (uia["nodes"] is JsonArray nodes)
+        {
+            foreach (var node in nodes)
+            {
+                if (node is JsonObject element
+                    && ReadInteger(element["elementId"]) is { } elementId)
                 {
-                    return Result(
-                        id,
-                        screenshotTool
-                            ? BuildScreenshotResult(fallback.Payload)
-                            : BuildJsonResult(fallback.Payload));
+                    elements[elementId] = element;
                 }
-
-                AppLog.Warn(
-                    "MCP auto 模式回退 RDP 失败："
-                    + (fallback.ErrorMessage ?? "未知原因"));
             }
-
-            return Result(id, ToolError(
-                agentResult.ErrorCode ?? "agent_error",
-                agentResult.ErrorMessage ?? "分身代理执行失败。"));
         }
 
-        if (agentResult.Result.ValueKind != JsonValueKind.Object)
+        return elements;
+    }
+
+    private void RecordUia(JsonObject uia, long elapsedMs)
+    {
+        var entry = new JsonObject
         {
-            return Result(id, ToolError("invalid_agent_response", "分身代理返回的结果不是 JSON 对象。"));
+            ["count"] = uia["count"]?.DeepClone() ?? 0,
+            ["truncated"] = uia["truncated"]?.DeepClone() ?? false,
+            ["elapsedMs"] = elapsedMs
+        };
+        lock (_metricsLock)
+        {
+            _lastUia = entry;
+        }
+    }
+
+    private void RecordScreenshot(JsonObject metadata, string? data, long elapsedMs)
+    {
+        var bytes = 0L;
+        if (!string.IsNullOrEmpty(data))
+        {
+            var padding = data.EndsWith("==", StringComparison.Ordinal)
+                ? 2
+                : data.EndsWith("=", StringComparison.Ordinal) ? 1 : 0;
+            bytes = (long)data.Length * 3 / 4 - padding;
         }
 
-        // 有些程序会让 GDI 截图返回纯黑；auto 模式再试一次 RDP 画面。
-        if (screenshotTool
-            && autoTransport
-            && screenshotNative
-            && _hostController is not null
-            && IsLikelyBlankScreenshot(agentResult.Result))
+        var entry = new JsonObject
         {
-            var fallback = await _hostController
-                .ExecuteAsync(toolName, arguments, cancellationToken)
-                .ConfigureAwait(false);
-            if (fallback.Ok)
+            ["source"] = "observe",
+            ["width"] = metadata["width"]?.DeepClone() ?? 0,
+            ["height"] = metadata["height"]?.DeepClone() ?? 0,
+            ["mimeType"] = metadata["mimeType"]?.DeepClone() ?? string.Empty,
+            ["bytes"] = bytes,
+            ["elapsedMs"] = elapsedMs
+        };
+        if (metadata["format"] is { } format)
+        {
+            entry["format"] = format.DeepClone();
+        }
+
+        lock (_metricsLock)
+        {
+            _lastScreenshot = entry;
+        }
+    }
+
+    private static JsonObject BuildCompositeResult(
+        JsonObject payload,
+        string? imageData,
+        string? imageMimeType,
+        int imageWidth,
+        int imageHeight,
+        bool isError = false,
+        string? errorText = null)
+    {
+        var content = new JsonArray();
+        if (!string.IsNullOrWhiteSpace(imageData))
+        {
+            content.Add(new JsonObject
             {
-                return Result(id, BuildScreenshotResult(fallback.Payload));
-            }
-
-            AppLog.Warn(
-                "MCP auto 截图回退 RDP 失败："
-                + (fallback.ErrorMessage ?? "未知原因"));
+                ["type"] = "image",
+                ["data"] = imageData,
+                ["mimeType"] = string.IsNullOrWhiteSpace(imageMimeType)
+                    ? "image/png"
+                    : imageMimeType
+            });
         }
 
-        return Result(
-            id,
-            screenshotTool
-                ? BuildScreenshotResult(agentResult.Result)
-                : BuildJsonResult(agentResult.Result));
+        content.Add(new JsonObject
+        {
+            ["type"] = "text",
+            ["text"] = payload.ToJsonString(IndentedJson)
+                       + (string.IsNullOrWhiteSpace(errorText) ? string.Empty : Environment.NewLine + errorText)
+        });
+
+        var response = new JsonObject
+        {
+            ["content"] = content,
+            ["structuredContent"] = payload.DeepClone(),
+            ["isError"] = isError
+        };
+        if (isError && !string.IsNullOrWhiteSpace(errorText))
+        {
+            response["structuredContent"]!["error"] = errorText;
+        }
+
+        return response;
     }
 
     private async Task<JsonObject> ExecuteHostToolAsync(
         JsonNode? id,
         string toolName,
         JsonObject arguments,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        JsonObject? screenshotWindowSpace = null)
     {
         var hostResult = await _hostController!
             .ExecuteAsync(toolName, arguments, cancellationToken)
@@ -346,7 +605,7 @@ internal sealed class McpProtocolHandler
         return Result(
             id,
             toolName == "desktop_screenshot"
-                ? BuildScreenshotResult(hostResult.Payload)
+                ? BuildScreenshotResponse(hostResult.Payload, arguments, screenshotWindowSpace)
                 : BuildJsonResult(hostResult.Payload));
     }
 
@@ -488,6 +747,49 @@ internal sealed class McpProtocolHandler
                     {
                         return error;
                     }
+                }
+            }
+        }
+
+        if (value is JsonObject objectValue
+            && schema["properties"] is JsonObject objectProperties)
+        {
+            var allowsAdditional = !(schema["additionalProperties"] is JsonValue additional
+                && additional.TryGetValue<bool>(out var additionalAllowed)
+                && !additionalAllowed);
+            if (schema["required"] is JsonArray requiredProperties)
+            {
+                foreach (var requiredNode in requiredProperties)
+                {
+                    var name = ReadString(requiredNode);
+                    if (string.IsNullOrEmpty(name) || !objectValue.ContainsKey(name))
+                    {
+                        return $"缺少必填参数：{path}.{name}。";
+                    }
+                }
+            }
+
+            foreach (var pair in objectValue)
+            {
+                if (!objectProperties.TryGetPropertyValue(pair.Key, out var propertyNode))
+                {
+                    if (allowsAdditional)
+                    {
+                        continue;
+                    }
+
+                    return $"未知参数：{path}.{pair.Key}。";
+                }
+
+                if (propertyNode is not JsonObject propertySchema)
+                {
+                    continue;
+                }
+
+                var error = ValidateValue(pair.Value, propertySchema, $"{path}.{pair.Key}");
+                if (error is not null)
+                {
+                    return error;
                 }
             }
         }
@@ -749,20 +1051,19 @@ internal sealed class McpProtocolHandler
     }
 
     private static JsonObject BuildJsonResult(JsonObject result) =>
-        BuildJsonResultText(result.ToJsonString(new JsonSerializerOptions
-        {
-            WriteIndented = true
-        }));
+        BuildJsonResultText(result.ToJsonString(IndentedJson), result);
 
-    private static JsonObject BuildJsonResult(JsonElement result) =>
-        BuildJsonResultText(JsonSerializer.Serialize(result, new JsonSerializerOptions
-        {
-            WriteIndented = true
-        }));
-
-    private static JsonObject BuildJsonResultText(string text)
+    private static JsonObject BuildJsonResult(JsonElement result)
     {
-        return new JsonObject
+        var node = JsonNode.Parse(result.GetRawText());
+        return BuildJsonResultText(
+            JsonSerializer.Serialize(result, IndentedJson),
+            node);
+    }
+
+    private static JsonObject BuildJsonResultText(string text, JsonNode? structured = null)
+    {
+        var response = new JsonObject
         {
             ["content"] = new JsonArray
             {
@@ -774,10 +1075,150 @@ internal sealed class McpProtocolHandler
             },
             ["isError"] = false
         };
+        if (structured is not null)
+        {
+            response["structuredContent"] = structured.DeepClone();
+        }
+
+        return response;
     }
 
-    private static JsonObject ToolError(string code, string message)
+    private static JsonObject ToolError(
+        string code,
+        string message,
+        JsonObject? details = null)
     {
+        var retryable = code is "agent_unavailable"
+            or "agent_timeout"
+            or "uia_timeout"
+            or "uia_busy"
+            or "input_busy"
+            or "input_timeout"
+            or "operation_timeout"
+            or "window_not_found"
+            or "wait_timeout"
+            or "snapshot_expired"
+            or "frame_expired"
+            or "frame_stale"
+            or "frame_window_gone"
+            or "frame_window_mismatch"
+            or "focus_lost"
+            or "window_offscreen"
+            or "background_occluded"
+            or "click_obscured"
+            or "drag_obscured"
+            or "scroll_obscured"
+            or "invalid_coordinates"
+            or "element_not_found"
+            or "screenshot_failed";
+        var structured = new JsonObject
+        {
+            ["code"] = code,
+            ["message"] = message,
+            ["retryable"] = retryable
+        };
+
+        var (hint, nextCall) = code switch
+        {
+            "background_unavailable" => (
+                "改用 delivery=foreground，或在支持 ValuePattern 的元素上使用 UIA。",
+                (JsonObject?)null),
+            "background_occluded" => (
+                "目标窗口被其他窗口遮挡；改用 delivery=foreground 或先前置目标窗口。",
+                (JsonObject?)null),
+            "background_not_supported" => (
+                "该动作没有后台实现；改用 delivery=foreground，或改用 UIA 元素操作。",
+                (JsonObject?)null),
+            "click_obscured" or "drag_obscured" or "scroll_obscured" => (
+                "先聚焦目标窗口，或改用后台点击/滚动。",
+                (JsonObject?)null),
+            "blocked_by_modal_dialog" => (
+                "先处理目标窗口的模态对话框，再重试；details.dialog 给出对话框信息。",
+                (JsonObject?)null),
+            "frame_stale" or "frame_expired" or "frame_window_gone"
+                or "frame_unverifiable" or "snapshot_expired" => (
+                "重新 observe 或截图后再操作。",
+                new JsonObject
+                {
+                    ["tool"] = "desktop_observe",
+                    ["arguments"] = new JsonObject()
+                }),
+            "ambiguous_window_target" => (
+                "用 processId 或更精确的 className/titleContains 指定窗口。",
+                (JsonObject?)null),
+            "focus_lost" => (
+                "先调用 desktop_window_focus 激活目标窗口。",
+                (JsonObject?)null),
+            "window_offscreen" => (
+                "先 desktop_window_focus，或设置 ensureVisible=true 把窗口移回可见区域。",
+                (JsonObject?)null),
+            "element_not_found" => (
+                "元素可能已失效；重新 observe 获取新的 elementId。",
+                new JsonObject
+                {
+                    ["tool"] = "desktop_observe",
+                    ["arguments"] = new JsonObject()
+                }),
+            "step_unverifiable" or "step_suspected_noop"
+                or "procedure_step_unverifiable" or "procedure_step_suspected_noop" => (
+                "先用 desktop_observe 确认当前状态，再决定是否重试该步骤。",
+                new JsonObject
+                {
+                    ["tool"] = "desktop_observe",
+                    ["arguments"] = new JsonObject()
+                }),
+            "agent_unavailable" or "agent_timeout" or "uia_timeout" or "uia_busy" => (
+                "调用 desktop_doctor 检查代理状态；代理不可用时先重新部署。",
+                new JsonObject
+                {
+                    ["tool"] = "desktop_doctor",
+                    ["arguments"] = new JsonObject()
+                }),
+            "wait_timeout" => (
+                "放宽 timeoutMs，或检查 condition 是否与当前状态匹配。",
+                new JsonObject
+                {
+                    ["tool"] = "desktop_observe",
+                    ["arguments"] = new JsonObject()
+                }),
+            "rdp_screenshot_disabled" => (
+                "在 DesktopTwin 的「MCP 桌面控制」菜单开启「允许RDP截图」，或改用 transport=agent。",
+                (JsonObject?)null),
+            "procedure_save_failed" => (
+                "检查磁盘空间和目录权限后重试，或传 discard=true 放弃本次录制。",
+                (JsonObject?)null),
+            "input_busy" => (
+                "当前有输入正在执行，请等待当前输入完成后重试。",
+                (JsonObject?)null),
+            "input_timeout" or "operation_timeout" => (
+                "操作超过代理截止时间；请重新 observe 当前状态后再决定是否重试或减小输入量。",
+                (JsonObject?)null),
+            "cancelled" => (
+                "操作已取消；请重新 observe 当前状态后再决定是否重试。",
+                (JsonObject?)null),
+            _ => (null, (JsonObject?)null)
+        };
+        if (hint is not null)
+        {
+            structured["hint"] = hint;
+        }
+
+        if (nextCall is not null)
+        {
+            structured["next_call"] = nextCall;
+        }
+
+        if (details is not null)
+        {
+            foreach (var pair in details)
+            {
+                if (!structured.ContainsKey(pair.Key))
+                {
+                    structured[pair.Key] = pair.Value?.DeepClone();
+                }
+            }
+        }
+
         return new JsonObject
         {
             ["content"] = new JsonArray
@@ -788,6 +1229,7 @@ internal sealed class McpProtocolHandler
                     ["text"] = $"{code}: {message}"
                 }
             },
+            ["structuredContent"] = structured,
             ["isError"] = true
         };
     }

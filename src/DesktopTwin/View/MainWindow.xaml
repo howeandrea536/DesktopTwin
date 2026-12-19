@@ -365,6 +365,20 @@
                                                  Header="{loc:Loc Menu.Mcp.CopyConfig}"
                                                  Icon="{ui:SymbolIcon Copy24}"
                                                  ToolTip="{loc:Loc Menu.Mcp.CopyConfig.ToolTip}" />
+                                    <!-- 仅在启用 MCP 时显示附加选项；分隔线也一起隐藏，避免留下孤立横线。 -->
+                                    <Separator Visibility="{Binding McpEnabled, Converter={StaticResource BooleanToVisibilityConverter}}" />
+                                    <ui:MenuItem Command="{Binding ToggleMcpAllowRdpScreenshotCommand}"
+                                                 Header="{loc:Loc Menu.Mcp.AllowRdpScreenshot}"
+                                                 IsCheckable="True"
+                                                 IsChecked="{Binding AllowRdpScreenshot, Mode=OneWay}"
+                                                 Visibility="{Binding McpEnabled, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                 ToolTip="{loc:Loc Menu.Mcp.AllowRdpScreenshot.ToolTip}" />
+                                    <ui:MenuItem Command="{Binding ToggleMcpTextOnlyCommand}"
+                                                 Header="{loc:Loc Menu.Mcp.TextOnly}"
+                                                 IsCheckable="True"
+                                                 IsChecked="{Binding McpTextOnly, Mode=OneWay}"
+                                                 Visibility="{Binding McpEnabled, Converter={StaticResource BooleanToVisibilityConverter}}"
+                                                 ToolTip="{loc:Loc Menu.Mcp.TextOnly.ToolTip}" />
                                 </ui:MenuItem>
                                 <Separator />
                                 <ui:MenuItem Header="{loc:Loc Menu.Diagnostics}">

@@ -45,6 +45,8 @@ public sealed class SettingsServiceTests : IDisposable
 
         // MCP 默认关闭；令牌由首次启用时生成，不在默认设置里写死。
         Assert.False(settings.Mcp.Enabled);
+        Assert.True(settings.Mcp.AllowRdpScreenshot);
+        Assert.False(settings.Mcp.TextOnly);
         Assert.Equal(McpSettings.DefaultPort, settings.Mcp.Port);
         Assert.Empty(settings.Mcp.AccessToken);
         Assert.Empty(settings.Mcp.PipeName);
@@ -83,6 +85,19 @@ public sealed class SettingsServiceTests : IDisposable
         using var service = new SettingsService(_directory);
 
         Assert.False(service.Current.Session.LocalGraphicsAcceleration);
+    }
+
+    [Fact]
+    public void 旧设置缺少MCP截图开关时默认允许RDP截图()
+    {
+        File.WriteAllText(
+            Path.Combine(_directory, "settings.json"),
+            "{\"SettingsVersion\":" + AppSettings.CurrentVersion + ",\"Mcp\":{\"Enabled\":false,\"Port\":39721}}");
+
+        using var service = new SettingsService(_directory);
+
+        Assert.True(service.Current.Mcp.AllowRdpScreenshot);
+        Assert.False(service.Current.Mcp.TextOnly);
     }
 
     [Fact]
